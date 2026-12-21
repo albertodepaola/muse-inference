@@ -310,6 +310,18 @@ class Worker:
                     self.drain(rid, gen)
 
 
+def scheduler_config(genai, args):
+    scheduler = genai.SchedulerConfig()
+    scheduler.max_num_seqs = args.concurrency
+    scheduler.cache_size = 3
+    scheduler.enable_prefix_caching = args.prefix_cache
+    if args.draft is None:
+        # With GenAI 2026.5.1's 256-token batches, an image arriving after
+        # three text prompts can generate only token 0 on the target-only path.
+        scheduler.max_num_batched_tokens = 2048
+    return scheduler
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True)
@@ -334,10 +346,7 @@ def main():
         ov.Core().get_property("GPU", "FULL_DEVICE_NAME"),
         file=sys.stderr,
     )
-    scheduler = genai.SchedulerConfig()
-    scheduler.max_num_seqs = args.concurrency
-    scheduler.cache_size = 3
-    scheduler.enable_prefix_caching = args.prefix_cache
+    scheduler = scheduler_config(genai, args)
     with tempfile.TemporaryDirectory(prefix="muse-openvino-") as directory:
         stage_ir(Path(directory), args.target, args.draft, args.width)
         properties = {}

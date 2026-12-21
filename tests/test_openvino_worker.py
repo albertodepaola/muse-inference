@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 from muse_inference import _openvino, download, glimmer, runtime
 from muse_inference._openvino_ir import stage_ir
-from muse_inference._openvino_worker import Worker, image_positions, render, sampling
+from muse_inference._openvino_worker import (
+    Worker,
+    image_positions,
+    render,
+    sampling,
+    scheduler_config,
+)
 from muse_inference.cli import main
 from muse_inference.resources import OPENVINO_MODEL
 
@@ -215,6 +221,16 @@ def test_sampling():
     assert sampled.ignore_eos and sampled.do_sample and sampled.max_new_tokens == 19
     assert sampled.rng_seed == 42 and sampled.top_k == 32 and sampled.top_p == 0.7
     assert sampled.stop_strings == {"end"}
+
+
+@pytest.mark.parametrize("draft,budget", [(None, 2048), ("assistant", 256)])
+def test_scheduler_keeps_concurrency_and_target_only_image_budget(draft, budget):
+    backend = SimpleNamespace(SchedulerConfig=lambda: SimpleNamespace(max_num_batched_tokens=256))
+    args = SimpleNamespace(concurrency=4, prefix_cache=False, draft=draft)
+    config = scheduler_config(backend, args)
+    assert config.max_num_seqs == 4
+    assert config.max_num_batched_tokens == budget
+    assert not config.enable_prefix_caching
 
 
 def test_worker_protocol(export, monkeypatch):
