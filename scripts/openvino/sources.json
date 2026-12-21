@@ -1,0 +1,242 @@
+{
+  "exports/target10": {
+    "files": {
+      ".gitattributes": {
+        "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+        "size": 1570
+      },
+      "README.md": {
+        "sha256": "53e8fc2b3aed606b328b172d9d159e99705cd7e90c4bacbc74681926a98704e3",
+        "size": 7894
+      },
+      "chat_template.jinja": {
+        "sha256": "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e",
+        "size": 7167
+      },
+      "config.json": {
+        "sha256": "c192748da7b8d12e7544764be820c81b0a13a7fc1d8fe01c6db927e9cb1af6e3",
+        "size": 5153
+      },
+      "generation_config.json": {
+        "sha256": "3c19298aaee5e91409c71fd2417bbf5910df7e3aa0afd65b5a9e05ff850c95c7",
+        "size": 185
+      },
+      "openvino_config.json": {
+        "sha256": "4998ad88c2774f32ea5effdff2d88e37e28de2101442187821b4ab995672a0ef",
+        "size": 1187
+      },
+      "openvino_detokenizer.bin": {
+        "sha256": "696bff034e3e4e80293dc65690a8fce90ee24ba08e8fd27e44a4592b739334ec",
+        "size": 3099359
+      },
+      "openvino_detokenizer.xml": {
+        "sha256": "ef37cf80064685325a2617830ab6c23da8a8f75206620512c3d0c0ca15b87163",
+        "size": 15216
+      },
+      "openvino_language_model.bin": {
+        "sha256": "790cb9c8b46e33ef6475ca626e91e8915495cc9545aa56c5e23b4c2856b2b0a1",
+        "size": 14915824185
+      },
+      "openvino_language_model.xml": {
+        "sha256": "8218283ae3d13f5a9ce409f0af00162919a0ea7985d94df7d34198d88a6a046d",
+        "size": 6241498
+      },
+      "openvino_text_embeddings_model.bin": {
+        "sha256": "55df22f3584d7bdb6aa848be5d4368b5ccdf4024af384c48577f9ea88f2eb2f8",
+        "size": 1345235608
+      },
+      "openvino_text_embeddings_model.xml": {
+        "sha256": "d4752eb390632fa886d9a2d19f839a51d478a0c297f37c8d884ae3b1e0e1e2ae",
+        "size": 10131
+      },
+      "openvino_tokenizer.bin": {
+        "sha256": "5834079be9ce9c272c14234aff48d20c80d0261897a41b2ef55ef1b6598a1b10",
+        "size": 13511078
+      },
+      "openvino_tokenizer.xml": {
+        "sha256": "3d92640b809806c462008db7f95f59c594a9694ca77dc9d7a941097b71a4ca39",
+        "size": 32140
+      },
+      "openvino_vision_embeddings_model.bin": {
+        "sha256": "7ab9c92e85a24f74f14020e8ecc8e3c35005d065c32b19e7895862d4327d0706",
+        "size": 1925317020
+      },
+      "openvino_vision_embeddings_model.xml": {
+        "sha256": "30fe05d9ffc199c4b08e24325221b95a37dc0adce14f757ad6b3fc649f5e2c5d",
+        "size": 3088029
+      },
+      "preprocessor_config.json": {
+        "sha256": "a17a7dec3f53333eff77bdfc22f527cdec906774f2ff32fdcba950176a9311de",
+        "size": 401
+      },
+      "processor_config.json": {
+        "sha256": "97e2a486dd9866b81f40cf4b8bc0c9ced9a7cd8a5bc65aa4cc2f4de0712dae77",
+        "size": 1084
+      },
+      "tokenizer.json": {
+        "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+        "size": 28129897
+      },
+      "tokenizer_config.json": {
+        "sha256": "4dda8d9709954d7b3f1d917319f9b915f1b995f77fbbd8fb9379e56842d84f1b",
+        "size": 79986
+      }
+    },
+    "repo": "OpenVINO/Muse-Glimmer-30B-int4-ov",
+    "revision": "53a0450269262f068d5b39088faf79379efb0656"
+  },
+  "sources/assistant10": {
+    "files": {
+      "LICENSE": {
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      },
+      "README.md": {
+        "sha256": "07aaa09b5d0df14a949ec9d1c4d7ce6e3639669ce747f0f2f15e3db238e42d16",
+        "size": 17353
+      },
+      "config.json": {
+        "sha256": "38915167b64b1e6405492aacae5b1b4511b6431163d2960b9bd25821df6fa30a",
+        "size": 883
+      },
+      "model.safetensors": {
+        "sha256": "fd88d337eb84f8d0e6ba33a7684d7efa6722d4460ba4d6badca9699418392a84",
+        "size": 5111976608
+      }
+    },
+    "repo": "meta-models/Muse-Glimmer-30B-assistant",
+    "revision": "e8192f3a8f617f74be2ce220360c89ef4789f39f"
+  },
+  "sources/assistant15": {
+    "files": {
+      ".gitattributes": {
+        "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+        "size": 1519
+      },
+      "LICENSE": {
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      },
+      "README.md": {
+        "sha256": "b471febdabe52420ba5c0cc9e346cba31eff3977e51ab4f1d32906bb37f88af6",
+        "size": 17551
+      },
+      "USAGE_POLICY.md": {
+        "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af",
+        "size": 5238
+      },
+      "config.json": {
+        "sha256": "95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c",
+        "size": 1173
+      },
+      "model.safetensors": {
+        "sha256": "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
+        "size": 5544328424
+      }
+    },
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "revision": "f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+  },
+  "sources/target15": {
+    "files": {
+      ".gitattributes": {
+        "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+        "size": 1570
+      },
+      "GETTING_STARTED.md": {
+        "sha256": "72dd5157704a9face1ceb07de48c77264b283911b7d73aed3705e9391d5cf278",
+        "size": 7707
+      },
+      "LICENSE": {
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      },
+      "README.md": {
+        "sha256": "3b95f2f4f54dddb7096d71d6218dcf711b7c1f815610d5baa50c3ec329ca42d6",
+        "size": 17412
+      },
+      "USAGE_POLICY.md": {
+        "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af",
+        "size": 5238
+      },
+      "chat_template.jinja": {
+        "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+        "size": 17034
+      },
+      "config.json": {
+        "sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+        "size": 5179
+      },
+      "generation_config.json": {
+        "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+        "size": 178
+      },
+      "model-00001-of-00012.safetensors": {
+        "sha256": "92cbecd24438599fc8600ded73eb185ed89abc1dc4fb92d8613cbc9ae98bdcb9",
+        "size": 2689663104
+      },
+      "model-00002-of-00012.safetensors": {
+        "sha256": "ad167f48c44a5a82a9e4202f9ec31aa5f6f8a98c8a786f660bfc99e717a2b044",
+        "size": 5157085800
+      },
+      "model-00003-of-00012.safetensors": {
+        "sha256": "5adc0fc5668e126c84e222d1b317d7a1a4000bc1c25a2b5d70a96d51574a5cdf",
+        "size": 5275714584
+      },
+      "model-00004-of-00012.safetensors": {
+        "sha256": "eacf17a529b17c5ebfd9b5c7b9811970406bb9b7aace5cc0527de08dbca06223",
+        "size": 5105266576
+      },
+      "model-00005-of-00012.safetensors": {
+        "sha256": "d8b455f4ab64a11e553226bdfd093a595c17c7c882a02e2de98601aa6d152e39",
+        "size": 5105266600
+      },
+      "model-00006-of-00012.safetensors": {
+        "sha256": "c3e1a6c1c05831d0a19ecf19bac071d87937295b3c6cd0cdb46a283ca809d5e8",
+        "size": 5275714656
+      },
+      "model-00007-of-00012.safetensors": {
+        "sha256": "cb1b66d828c1e299b1726532997c6b18efcb9aeeb449c58ad6e1560559a48ee8",
+        "size": 5105266600
+      },
+      "model-00008-of-00012.safetensors": {
+        "sha256": "6439f7f1a08e990aeecea3b52ae5e90d6ee3e3d55a97d46f0a10272dfa904fdf",
+        "size": 5105266600
+      },
+      "model-00009-of-00012.safetensors": {
+        "sha256": "33a78917ab1bc81f583bf663fb4f2c70f05b0159f75134b27c43bf3dd75bbdd7",
+        "size": 5275714656
+      },
+      "model-00010-of-00012.safetensors": {
+        "sha256": "e894e20ca66d8c5af47f05e52884ce558fae2b165b73d3b7734a72794e78af34",
+        "size": 5105266600
+      },
+      "model-00011-of-00012.safetensors": {
+        "sha256": "97d7399778057b6d313c45b1603c43e6ca27cdc3259c0496c136d56f56557105",
+        "size": 5105266600
+      },
+      "model-00012-of-00012.safetensors": {
+        "sha256": "afabe749552c201b438c6a9a8d2fddfb5a7cddee03195f4907df1b6ed2eeb43a",
+        "size": 5247940376
+      },
+      "model.safetensors.index.json": {
+        "sha256": "4f2dfe74a36e18dc6ce8f2a45e9c44eb4bd513d689a37c0c17c0385add651780",
+        "size": 132636
+      },
+      "processor_config.json": {
+        "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+        "size": 1119
+      },
+      "tokenizer.json": {
+        "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+        "size": 28129897
+      },
+      "tokenizer_config.json": {
+        "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+        "size": 79967
+      }
+    },
+    "repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+  }
+}

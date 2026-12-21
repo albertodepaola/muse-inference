@@ -1,0 +1,124 @@
+{
+  "exports/draft10": {
+    "config.json": {
+      "sha256": "c287fb8dc08c962dbafa664400fade3905a60cf0f6b329da9b75a58d46c88560",
+      "size": 902
+    },
+    "openvino_config.json": {
+      "sha256": "1d3a6eb48e7d576f1b6f10784086dd4aac1aa6cebc743a864aa5ce52a1e551c2",
+      "size": 446
+    },
+    "openvino_model.bin": {
+      "sha256": "4da196b2c427365ae55b650c275870f59eed70e6d4fd4e007c6ee61b635dd048",
+      "size": 1378117304
+    },
+    "openvino_model.xml": {
+      "sha256": "0cf420268693a81fe3696913d1052c16130721947e8f90c4ae17d8a859882ff6",
+      "size": 639957
+    }
+  },
+  "exports/draft15": {
+    "config.json": {
+      "sha256": "3067a2805c5d9008960aad55ea3b059bf479f7a8b552483317a3e8342fc49191",
+      "size": 1305
+    },
+    "generation_config.json": {
+      "sha256": "6a74b062a716ac0ad9950bb91dfe2d122e41eb548fa3f0015aa68e019fdb780b",
+      "size": 191
+    },
+    "openvino_config.json": {
+      "sha256": "1e1fae16c19ff41a991a14928d84ae45fdb1a6143795fdbbcd17cb0a53fb5736",
+      "size": 449
+    },
+    "openvino_markov_head_model.bin": {
+      "sha256": "8b0e0e853c78bb7769887761dc58de3638c4015858d45bc5600b8a4d57ea66ec",
+      "size": 210305080
+    },
+    "openvino_markov_head_model.xml": {
+      "sha256": "0d63f831c632418934858b8d59d6fe66de6312e7031e45d19c8a5992dc00324f",
+      "size": 31814
+    },
+    "openvino_model.bin": {
+      "sha256": "db4934f68e1a904b6155048904be4b3adf99743ba19dfaad38e73089c9518139",
+      "size": 1438886720
+    },
+    "openvino_model.xml": {
+      "sha256": "7241a7b62cfaadf493483e1b23bc36e8c4a2bfca31ae13eacacef417de7ced86",
+      "size": 982669
+    }
+  },
+  "exports/target15": {
+    "chat_template.jinja": {
+      "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "size": 17034
+    },
+    "config.json": {
+      "sha256": "d6e00e402f72f42a4f4520b7c0eff966724c31927e4771fef86d0aeb3bc7878b",
+      "size": 5224
+    },
+    "generation_config.json": {
+      "sha256": "c28edbcaa8d11c987d1e0c405c101e5284fc6183f8b3b567b7000f4cc6812eec",
+      "size": 214
+    },
+    "openvino_config.json": {
+      "sha256": "3545d0b585384fee3f2c9c81b960a05163e5caf623cb7134bfa15ed0928617e8",
+      "size": 1147
+    },
+    "openvino_detokenizer.bin": {
+      "sha256": "09edac4598f0f3f82a1bddcbf2dbfcacd5605c29a7bebc2dfff54461d91ec025",
+      "size": 3099360
+    },
+    "openvino_detokenizer.xml": {
+      "sha256": "e850fef0538e5c5e790aac622730cc71de81b6a2dd1d75b5c108c5dcca73e2f1",
+      "size": 26613
+    },
+    "openvino_language_model.bin": {
+      "sha256": "2969bf1f29efe49f2d70216e1abd9ac7c6f634a1ae47b1dd21154d747382a124",
+      "size": 14915824216
+    },
+    "openvino_language_model.xml": {
+      "sha256": "994d759d31cd4d7d6adc406d2ea6fe0f9ea465399336299a4aad02791e6d9e1b",
+      "size": 6252649
+    },
+    "openvino_text_embeddings_model.bin": {
+      "sha256": "72e04a1d363ce0a5de16311fa1fff005ddaa2ee02d7a621c4ae70a2cf9d08a86",
+      "size": 1345235588
+    },
+    "openvino_text_embeddings_model.xml": {
+      "sha256": "1a52de8c4d640f0b8950c388403daa84b162b2f5248a36997064efb384914d26",
+      "size": 5850
+    },
+    "openvino_tokenizer.bin": {
+      "sha256": "f7748c210ce8e629a0ea6cdabcb8a30ca30a8ebc05e0d7c78ede5b8aa87ee0f4",
+      "size": 13511096
+    },
+    "openvino_tokenizer.xml": {
+      "sha256": "d16953305f721d07339b85352878435f350a1b8a4acb731da04d808d78b71b0c",
+      "size": 45133
+    },
+    "openvino_vision_embeddings_model.bin": {
+      "sha256": "80e370bbca514fbfae7bd795bb5777da012e15f182736cacf0e0ffef29700ac0",
+      "size": 1925317024
+    },
+    "openvino_vision_embeddings_model.xml": {
+      "sha256": "b972826db8a437202eae76a718058979a5e67490308fca5a58b0b5be56770339",
+      "size": 3084372
+    },
+    "preprocessor_config.json": {
+      "sha256": "a17a7dec3f53333eff77bdfc22f527cdec906774f2ff32fdcba950176a9311de",
+      "size": 401
+    },
+    "processor_config.json": {
+      "sha256": "068c434908e61f6364c33343c54083f9e4228fd458d7b2f1e3a89c13f168ec74",
+      "size": 1119
+    },
+    "tokenizer.json": {
+      "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "size": 28129897
+    },
+    "tokenizer_config.json": {
+      "sha256": "e5894efaece915944f9500e184639ce86458983dae054a9af260e61143372345",
+      "size": 80015
+    }
+  }
+}
