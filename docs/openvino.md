@@ -31,7 +31,7 @@ muse-inference serve --model /models/target --context 8192 --concurrency 4 \
 
 The assistant is optional. Passing its directory enables drafting. `--no-dflash` disables it. The draft width defaults to three proposals per step. Zero selects the export's block size minus one. Set the width at startup for all clients.
 
-For a shared TOML file, put the model path at the top level and use `[backends.openvino]` for the IR settings. Run `muse-inference serve --config glimmer.toml`. This example shows all six supported settings in that table.
+For a shared TOML file, put the model path at the top level and use `[backends.openvino]` for the IR settings. Run `muse-inference serve --config glimmer.toml`. This example uses the default continuous batching mode.
 
 ```toml
 model = "/models/target"
@@ -95,9 +95,9 @@ The assistant needs a `token_type_ids` input. DFlash2 also requires the exported
 
 ## How it works
 
-Muse retains its existing API server, chat templates, tool parsing and session history. It starts a Python worker using the same multiplexed request protocol as the compiled workers. The child runs one GenAI `ContinuousBatchingPipeline` on `GPU`, including the optional draft model. No separate model server is required.
+Muse retains its existing API server, chat templates, tool parsing and session history. It starts a Python worker using the same multiplexed request protocol as the compiled workers. By default the child runs one GenAI `ContinuousBatchingPipeline` on `GPU`, including the optional draft model. No separate model server is required.
 
-### Context and concurrency
+### Context and concurrency with GenAI
 
 The default context is 8,192 tokens per request, including media, the chat template and output. GenAI shares the KV cache among active requests and divides it between target and assistant when drafting. The scheduler requests 3 GB for up to 65,536 tokens of combined context (`--context` times `--concurrency`) and 5 GB above that. A larger context limit cannot guarantee enough GPU memory to fill every session. Reduce concurrency or shorten the prompt if the cache runs out.
 
@@ -110,3 +110,19 @@ When drafting with prefix caching in windows up to 8,192 tokens, the scheduler u
 For Glimmer 1.5, the worker sets the GPU property `ACTIVATIONS_SCALE_FACTOR` to 32. With the export defaults, GenAI 2026.5.1 could emit only token zero for repeated images or for an image split between prefill steps. This is a runtime setting. The exported weights and configuration stay unchanged.
 
 Prefix caching is enabled by default. Set `--prefix-cache-entries 0` to disable it. Any positive value enables caching for the pipeline. GenAI controls block eviction and cannot enforce an exact entry count. Native KV formats and CPU offload are unsupported.
+
+## Experimental text mode for Glimmer 1.5 at long context
+
+Use a Glimmer 1.5 INT4 target and the pinned OpenVINO 2026.5.1 dependencies. The following command reserves a total window of 1,048,576 positions for one request, including the chat template and generated tokens.
+
+```sh
+muse-inference serve --model /models/target --openvino-windowed --context 1048576
+```
+
+For TOML, set `windowed = true` in `[backends.openvino]`. The mode selects one slot and disables prefix caching. Omit assistant paths. Explicitly requesting an assistant, multiple slots or a positive prefix cache size fails at startup. Only text is supported. For images, video, concurrent requests, DFlash or prefix reuse, use the default GenAI mode.
+
+Muse still renders the chat, handles sessions and exposes the usual API. The worker calls OpenVINO Runtime directly for this mode. It embeds at most 2,048 positions at a time. The 39 sliding layers reuse groups of 16 pages once all queries in the next chunk have moved beyond them. Each page holds 16 tokens. Evicting 256 tokens at a time keeps the attention reductions aligned with the full-history calculation. The 13 global layers retain the entire prefix, with absolute position IDs throughout. The worker checks the graph, window sizes and U4 cache layout at startup because the paged-attention conversion is internal to the pinned runtime. The export stays unchanged.
+
+At a context of 1,048,576, this layout requires 4.22 GiB of U4 cache on top of the weights and execution buffers. Allocate enough headroom for model loading, tokenization and the HTTP service. Set a smaller context if the GPU cannot allocate the full cache. A one-million-token input can take hours to prefill on a single GPU because the global layers read a growing history. Set the client and any proxy timeouts accordingly. For progress on stderr, set `OPENVINO_LOG_LEVEL=2`. The worker checks for cancellation between forwards.
+
+The worker uses greedy decoding at temperature zero. For sampling it applies temperature, top-k and top-p to the final row with a NumPy generator. Identical seeds across different runtimes can produce different sequences. Each new request reprocesses its entire transcript, including later turns of the same session.
