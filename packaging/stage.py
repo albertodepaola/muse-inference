@@ -45,9 +45,10 @@ def gcc_runtime_notices(openmp: bool, share: Path = Path("/usr/share")) -> list[
 def _inject_serving_factories(source: str) -> str:
     """Expose per-app constructors and worker environment in the pinned bootstrap without forking its worker lifecycle."""
     for old, new in (
+        ('choices=("mlx", "cuda", "native")', 'choices=("mlx", "cuda", "native", "openvino")'),
         ("def build_app_from_args(args):", "def build_app_from_args(args, *, template_factory=ChatTemplate, "
-         "chat_factory=legacy.MuseGlimmerServingChat, worker_env=None):"),
-        ("                _worker_command(args),\n", "                _worker_command(args),\n                env=worker_env,\n"),
+         "chat_factory=legacy.MuseGlimmerServingChat, worker_env=None, worker_command=None):"),
+        ("                _worker_command(args),\n", "                worker_command or _worker_command(args),\n                env=worker_env,\n"),
         ("    template = ChatTemplate(\n", "    template = template_factory(\n"),
         ("                yield legacy.MuseGlimmerServingChat(\n", "                yield chat_factory(\n"),
     ):
@@ -82,7 +83,7 @@ def stb_directory(build: Path) -> Path:
 
 
 def stage(
-    source: Path, worker_dir: Path, *, editable: bool = False, ffmpeg_prefix: Path | None = None
+    source: Path, worker_dir: Path | None, *, editable: bool = False, ffmpeg_prefix: Path | None = None
 ) -> None:
     # Validate the entire replacement before touching an existing editable install.
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=PACKAGE) as temporary:
@@ -129,12 +130,15 @@ def rocm_provenance(payload: Path) -> dict:
 
 
 def _stage(
-    source: Path, worker_dir: Path, package: Path, *, editable: bool, ffmpeg_prefix: Path | None = None
+    source: Path, worker_dir: Path | None, package: Path, *, editable: bool, ffmpeg_prefix: Path | None = None
 ) -> str:
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     linux = platform.system() == "Linux"
-    rocm = linux and os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm"
-    cuda = linux and not rocm
+    backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
+    rocm = linux and backend == "rocm"
+    cuda = linux and backend == "cuda"
+    if (worker_dir is None) != (linux and backend == "openvino"):
+        raise ValueError("Only the OpenVINO build uses a Python worker without native artifacts")
     if rocm:
         metadata = rocm_provenance(worker_dir)
         revision = metadata["revision"]
@@ -154,7 +158,9 @@ def _stage(
             local_changes = acquisition["local_source_hash"](source)
             if local_changes:
                 metadata["local_changes"] = local_changes
-    worker = worker_dir / "muse_glimmer_batching_worker"
+    worker = worker_dir / "muse_glimmer_batching_worker" if worker_dir is not None else None
+    if worker is None:
+        metadata["backend"] = "openvino"
     if cuda:
         metadata["backend"] = "cuda"
         metadata["cuda_version"] = "13.2"
@@ -162,7 +168,7 @@ def _stage(
         if ffmpeg_prefix is not None:
             ffmpeg = runpy.run_path(str(ROOT / "packaging/ffmpeg.py"))
             metadata["ffmpeg_version"] = ffmpeg["VERSION"]
-    artifacts = [worker] if linux else [worker, worker_dir / "mlx.metallib"]
+    artifacts = [] if worker is None else [worker] if linux else [worker, worker_dir / "mlx.metallib"]
     for path in artifacts:
         if not path.is_file():
             raise ValueError(f"Missing native artifact: {path}")
@@ -216,6 +222,9 @@ def _stage(
     (vendor / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
     native = package / "_native"
     native.mkdir()
+    if worker_dir is None:
+        # Install the empty directory to clear stale native artifacts from an earlier build.
+        return revision
     if rocm:
         bundler = runpy.run_path(str(ROOT / "packaging/linux.py"))
         patterns = runpy.run_path(str(ROOT / "packaging/rocm.py"))["MODULE_PATTERNS"]

@@ -267,11 +267,16 @@ def main(*, editable: bool = False) -> None:
     target = (platform.system(), platform.machine())
     if target not in {("Darwin", "arm64"), ("Linux", "x86_64")}:
         raise RuntimeError(
-            "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA or ROCm."
+            "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA, ROCm or OpenVINO."
         )
     backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
+    if target[0] == "Linux" and backend == "openvino":
+        # The GenAI worker is Python. Only the pinned HTTP server comes from ExecuTorch.
+        source = runpy.run_path(str(ROOT / "packaging/source.py"))["source_checkout"](editable=editable)
+        runpy.run_path(str(ROOT / "packaging/stage.py"))["stage"](source, None, editable=editable)
+        return
     if target[0] == "Linux" and backend not in {"cuda", "rocm"}:
-        raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda or rocm, not {backend!r}")
+        raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda, rocm or openvino, not {backend!r}")
     if target[0] == "Linux" and backend == "rocm" and os.environ.get("MUSE_INFERENCE_NATIVE_PAYLOAD"):
         package_rocm(editable=editable)
         return

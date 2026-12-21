@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Settings, config_overrides, load_defaults, load_settings
-from .resources import resource_path
+from .resources import OPENVINO_MODEL, resource_path
 
 CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 #: Settings a running server does not advertise: script mode reuses one only when none is set.
@@ -124,7 +124,7 @@ both override the selected model's defaults. Temperature and max_tokens are set
 by the client on each request.""",
     )
     command.add_argument("--config", type=Path, help="TOML overrides; read only when explicitly supplied")
-    command.add_argument("--model", help="Local .pte or .ptn file, or a directory holding one (with one of each, this build's format); "
+    command.add_argument("--model", help="Local Glimmer OpenVINO IR directory, .pte or .ptn file, or a directory holding one (with one of each, this build's format); "
         "otherwise use the selected model")
     command.add_argument(
         "--tokenizer", type=tokenizer_folder, metavar="DIR",
@@ -209,7 +209,7 @@ by the client on each request.""",
     command.add_argument(
         "--dflash-draft",
         metavar="PATH",
-        help="DFlash or DFlash2 draft .ptn for a .ptn model; turns DFlash on unless --no-dflash "
+        help="DFlash or DFlash2 assistant directory for OpenVINO or draft .ptn for a .ptn model; turns DFlash on unless --no-dflash "
         "(default: dflash.ptn or dflash2.ptn next to the model)",
     )
     return root
@@ -336,7 +336,11 @@ def main(argv: list[str] | None = None) -> int:
                 "helion_attention is Mac-only. On CUDA use [backends.cuda] helion_kernels "
                 "or serve --helion-kernels / --no-helion-kernels."
             )
-        if model.suffix == ".ptn":
+        if model.name == OPENVINO_MODEL:
+            from ._openvino import settings_for_export
+
+            settings = settings_for_export(model, values, args.dflash_draft)
+        elif model.suffix == ".ptn":
             settings = settings.model_copy(update={"dflash": ptn_dflash(model, settings, values, args, pulled)})
         elif settings.dflash_draft and not args.dflash_draft:
             # The [backends.native] table is for .ptn models; a .pte carries its own DFlash program.

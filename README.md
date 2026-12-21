@@ -2,7 +2,7 @@
 
 Run Meta's Muse models, including [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch), on your own machine. Local inference needs no API key.
 
-You need macOS 26.2 or newer on Apple silicon, or Linux with an NVIDIA GPU or an AMD GPU supported by ROCm 10.0. Python 3.11+.
+You need macOS 26.2 or newer on Apple silicon, or Linux with an NVIDIA GPU, an AMD GPU supported by ROCm 10.0, or an Intel GPU supported by [OpenVINO GenAI](docs/openvino.md). Python 3.11+.
 
 ## Quickstart
 
@@ -34,6 +34,8 @@ uv pip install --no-index --no-deps ./rocm_sdk_core-*.whl ./rocm_sdk_libraries-*
 See the [ROCm guide](docs/rocm.md#prerequisites) to find the right device package for your GPU.
 
 </details>
+
+**Intel GPU on Linux** — Follow the [OpenVINO guide](docs/openvino.md) to build from source and serve a local Glimmer 1.0 or 1.5 export. The `pull` instructions below apply to ExecuTorch checkpoints.
 
 **Mac or NVIDIA CUDA:** Install from PyPI in the active environment:
 

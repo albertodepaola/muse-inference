@@ -238,8 +238,9 @@ def test_a_prebuilt_rocm_payload_stages_from_anywhere(tmp_path, monkeypatch):
     files = {
         "CMakePresets.json": "{}\n", "LICENSE": "ExecuTorch license\n",
         "examples/llm_server/python/server.py": "READY = True\n",
-        # The four lines stage rewrites to inject its serving factories.
+        # The launcher fragments stage rewrites to inject its serving factories.
         "examples/models/muse-glimmer/serving/serve_batching.py": (
+            'def arguments(parser): parser.add_argument("--backend", choices=("mlx", "cuda", "native"))\n'
             "def build_app_from_args(args):\n    def chats():\n        if args:\n            if args:\n"
             "                yield legacy.MuseGlimmerServingChat(\n                    args)\n"
             "    template = ChatTemplate(\n        args)\n    return launch(\n                _worker_command(args),\n    )\n"),
@@ -291,13 +292,13 @@ def test_a_prebuilt_rocm_payload_stages_from_anywhere(tmp_path, monkeypatch):
         stage(source, payload)
 
 
-def test_linux_backend_must_be_cuda_or_rocm(monkeypatch):
+def test_linux_backend_must_be_recognized(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     build = runpy.run_path(str(root / "packaging/build_native.py"))
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "hip")
-    with pytest.raises(RuntimeError, match="must be cuda or rocm"):
+    with pytest.raises(RuntimeError, match="must be cuda, rocm or openvino"):
         build["main"]()
 
 
@@ -338,10 +339,11 @@ def test_cuda_video_wheel_must_link_ffmpeg_and_include_its_source_notice(tmp_pat
 
 @pytest.mark.parametrize(("backend", "system", "suffix"), [
     ("rocm", "Linux", "+rocm10.0"), ("cuda", "Linux", ""), (None, "Linux", ""),
+    ("openvino", "Linux", "+openvino"), ("openvino", "Darwin", ""),
     # Only Linux builds read the backend variable; a Mac build stays the Metal wheel.
     ("rocm", "Darwin", ""),
 ])
-def test_rocm_build_labels_its_version(tmp_path, monkeypatch, backend, system, suffix):
+def test_backend_build_labels_its_version(tmp_path, monkeypatch, backend, system, suffix):
     pytest.importorskip("setuptools")
     root = Path(__file__).resolve().parents[1]
     env = {key: value for key, value in os.environ.items() if key != "MUSE_INFERENCE_NATIVE_BACKEND"}
@@ -382,7 +384,7 @@ def test_version_includes_the_installed_local_label(monkeypatch, installed, expe
         importlib.reload(muse_inference)
 
 
-@pytest.mark.parametrize("backend", ["rocm", "cuda"])
+@pytest.mark.parametrize("backend", ["rocm", "cuda", "openvino"])
 def test_the_install_check_covers_what_the_installation_serves(tmp_path, monkeypatch, backend):
     # The ROCm worker refuses the catalog's CUDA exports, so its check must not try them.
     if importlib.util.find_spec("muse_inference._vendor") is None:

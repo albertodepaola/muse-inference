@@ -257,7 +257,7 @@ def test_only_required_dependencies_are_initialized(acquisition, monkeypatch, tm
     assert (snapshot / "deps/needed/new.cpp").read_text() == "// new source\n"
 
 
-@pytest.mark.parametrize("backend", ["rocm", "cuda"])
+@pytest.mark.parametrize("backend", ["rocm", "cuda", "openvino"])
 def test_the_rocm_build_initializes_the_native_engine_sources(acquisition, monkeypatch, tmp_path, backend):
     module, origin, _ = acquisition
     monkeypatch.setattr(module.platform, "system", lambda: "Linux")

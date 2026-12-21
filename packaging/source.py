@@ -53,6 +53,8 @@ def required_submodules(*, all_backends: bool = False) -> list[str]:
         return [*MLX_SUBMODULES, *NATIVE_SUBMODULES]
     if platform.system() != "Linux":
         return MLX_SUBMODULES
+    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "openvino":
+        return []  # Only ExecuTorch's Python serving sources are packaged.
     if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm":
         return [*CUDA_SUBMODULES, *NATIVE_SUBMODULES]
     return CUDA_SUBMODULES

@@ -21,7 +21,13 @@ from typing import NamedTuple
 from ._pte import has_vision_encoder
 from .catalog import DFLASH_DRAFTS
 from .config import Settings
-from .resources import installed_backend, installed_rocm_version, native_dir, resource_path
+from .resources import (
+    OPENVINO_MODEL,
+    installed_backend,
+    installed_rocm_version,
+    native_dir,
+    resource_path,
+)
 
 
 def supports_images(model: Path) -> bool:
@@ -37,7 +43,9 @@ def supports_images(model: Path) -> bool:
 
 
 def accepts_images(model: Path, settings: Settings) -> bool:
-    """Whether serve takes images for this model: a .pte with its vision program, or a .ptn with a vision package."""
+    """Whether this export includes a vision program or has a configured vision package."""
+    if model.name == OPENVINO_MODEL:
+        return (model.parent / "openvino_vision_embeddings_model.xml").is_file()
     return supports_images(model) or (model.suffix == ".ptn" and bool(settings.native_vision_ptn))
 
 
@@ -299,12 +307,16 @@ MAX_VISION_PATCHES = 4096
 def server_options(model: Path, settings: Settings) -> list[str]:
     tokenizer = resource_path(settings.tokenizer)
     native = model.suffix == ".ptn"
-    if not native and installed_backend() == "rocm":
+    openvino = model.name == OPENVINO_MODEL
+    if not native and not openvino and installed_backend() == "rocm":
         raise ValueError(f"This ROCm build serves .ptn models only; {model.name} is an export for the CUDA or Metal build.")
-    backend = "native" if native else "cuda" if platform.system() == "Linux" else "mlx"
+    if openvino:
+        backend = "openvino"
+    else:
+        backend = "native" if native else "cuda" if platform.system() == "Linux" else "mlx"
     options = [
         "--worker-bin",
-        str(native_dir() / settings.worker),
+        sys.executable if openvino else str(native_dir() / settings.worker),
         "--model-path",
         str(model),
         "--tokenizer-path",
@@ -337,6 +349,8 @@ def server_options(model: Path, settings: Settings) -> list[str]:
     if settings.prefix_cache_entries > 0 and settings.prefix_checkpoint_prompt_end == "every":
         options.extend(["--prefix-checkpoint-prompt-end", "every"])
     options.extend(default_max_tokens_options(settings))
+    if openvino:
+        return options
     if native:
         # The .ptn holds every weight; a DFlash draft and a vision package are packages of their own.
         device = native_device(settings)
@@ -673,11 +687,17 @@ def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_s
 
     if model.suffix == ".ptn" and not native_serving_supported():
         raise ValueError("This installation cannot serve .ptn models: its worker lacks ExecuTorch's native backend.")
-    if model.suffix == ".ptn" and platform.system() == "Linux":
+    worker_options = {}
+    if model.name == OPENVINO_MODEL:
+        from ._openvino import worker_command
+
+        worker_options["worker_command"] = worker_command(model, settings)
+    elif model.suffix == ".ptn" and platform.system() == "Linux":
         worker_env = use_rocm_runtime(None)
         settings = resolve_native_device(settings, worker_env)
+        worker_options["worker_env"] = worker_env
     else:
-        worker_env = worker_environment(settings)
+        worker_options["worker_env"] = worker_environment(settings)
     options = [*server_options(model, settings), "--api-dialect", api_dialect]
     if evict_idle_sessions:
         options.append("--evict-idle-sessions")
@@ -685,9 +705,9 @@ def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_s
     # The released 1.0 server used ExecuTorch's patched template (not the HF file).
     # Keep that exact renderer and normalization only for the bundled 1.0 directory.
     if Path(args.hf_tokenizer).resolve() == resource_path("tokenizers/glimmer_1_0").resolve():
-        return serving.build_app_from_args(args, worker_env=worker_env)
+        return serving.build_app_from_args(args, **worker_options)
     from ._glimmer_chat import SelectedTemplate, SelectedTemplateChat
 
     return serving.build_app_from_args(
-        args, template_factory=SelectedTemplate, chat_factory=SelectedTemplateChat, worker_env=worker_env
+        args, template_factory=SelectedTemplate, chat_factory=SelectedTemplateChat, **worker_options
     )

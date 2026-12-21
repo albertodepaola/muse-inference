@@ -4,6 +4,8 @@
 import json
 from pathlib import Path
 
+OPENVINO_MODEL = "openvino_language_model.xml"
+
 
 def resource_path(name: str) -> Path:
     source = Path(__file__).resolve()

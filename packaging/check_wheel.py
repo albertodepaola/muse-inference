@@ -149,16 +149,25 @@ def check_wheel(wheel: Path) -> None:
             for name in archive.namelist()
         ):
             raise ValueError("Wheel contains the obsolete muse_glimmer Python package")
-        worker_name = next(
+        provenance_name = next(
             name
             for name in archive.namelist()
-            if name.endswith("muse_inference/_native/muse_glimmer_batching_worker")
+            if name.endswith("muse_inference/_vendor/provenance.json")
         )
-        package = worker_name.rsplit("/_native/", 1)[0]
+        package = provenance_name.rsplit("/_vendor/", 1)[0]
+        provenance = json.loads(archive.read(provenance_name))
+        openvino = local == "openvino"
+        if openvino != (provenance.get("backend") == "openvino"):
+            raise ValueError("OpenVINO wheels require matching +openvino version and provenance")
+        if openvino and any(name.startswith(f"{package}/_native/") for name in archive.namelist()):
+            raise ValueError("The OpenVINO wheel must not contain a native payload")
+        payload = (
+            ("_openvino.py", "_openvino_ir.py", "_openvino_worker.py")
+            if openvino else ("_native/muse_glimmer_batching_worker", "_native/THIRD_PARTY_NOTICES")
+        )
         for name in (
-            "_native/muse_glimmer_batching_worker",
+            *payload,
             *(() if linux else ("_native/mlx.metallib",)),
-            "_native/THIRD_PARTY_NOTICES",
             "_vendor/LICENSE",
             "_vendor/glimmer/serve_batching.py",
             "_vendor/llm_server/server.py",
@@ -172,18 +181,18 @@ def check_wheel(wheel: Path) -> None:
         ):
             if not archive.getinfo(f"{package}/{name}").file_size:
                 raise ValueError(f"Empty wheel resource: {name}")
-        provenance = json.loads(archive.read(f"{package}/_vendor/provenance.json"))
         if (
             not re.fullmatch(r"[0-9a-f]{40}", provenance["revision"])
             or "local_changes" in provenance
         ):
             raise ValueError("Release wheels require a clean, pinned ExecuTorch revision")
-        info = archive.getinfo(worker_name)
-        if not (info.external_attr >> 16) & 0o111:
-            raise ValueError("Packaged worker is not executable")
-        worker = Path(directory) / "worker"
-        worker.write_bytes(archive.read(info))
-        if linux:
+        if not openvino:
+            info = archive.getinfo(f"{package}/_native/muse_glimmer_batching_worker")
+            if not (info.external_attr >> 16) & 0o111:
+                raise ValueError("Packaged worker is not executable")
+            worker = Path(directory) / "worker"
+            worker.write_bytes(archive.read(info))
+        if linux and not openvino:
             linux_build = runpy.run_path(str(ROOT / "packaging/linux.py"))
             system = linux_runtime(provenance, local, linux_build)
             native = Path(directory) / "native"
@@ -200,7 +209,7 @@ def check_wheel(wheel: Path) -> None:
             notices = (native / "THIRD_PARTY_NOTICES").read_text()
             check_notices(notices, provenance)
             check_cuda_ffmpeg(native / "muse_glimmer_batching_worker", provenance, notices, linux_build)
-        else:
+        elif not linux:
             architecture = subprocess.check_output(
                 ["lipo", "-archs", str(worker)], text=True
             ).strip()
@@ -229,7 +238,9 @@ def check_wheel(wheel: Path) -> None:
         distribution = Parser().parsestr(archive.read(metadata).decode())
         if distribution["Name"] != "muse-inference" or distribution["Version"] != full_version:
             raise ValueError("Wheel metadata and release version disagree")
-    print(f"Verified {wheel.name}: native payload and bundled dependencies.")
+        if openvino and "openvino" not in distribution.get_all("Provides-Extra", []):
+            raise ValueError("OpenVINO wheel missing the openvino extra")
+    print(f"Verified {wheel.name}: worker and bundled dependencies.")
 
 
 # Run inside the installed wheel's environment, from an empty working directory: every
@@ -253,6 +264,7 @@ pte.with_name('aoti_cuda_blob.ptd').touch()
 ptn = Path.cwd() / 'model.ptn'
 ptn.touch()
 rocm = installed_backend() == 'rocm'
+openvino = installed_backend() == 'openvino'
 catalog = load_catalog()
 tokenizers, workers = set(), set()
 
@@ -271,6 +283,12 @@ def check(profile, model):
 
 
 for name, release in catalog.models.items():
+    if openvino:
+        # The OpenVINO worker takes local exports, outside the download catalog.
+        xml = Path.cwd() / 'openvino_language_model.xml'
+        xml.touch()
+        check(release.serving, xml)
+        continue
     for variant, locations in release.variants.items():
         if target in locations:
             # The export's model decides, not a draft beside it; a directory-only entry names
@@ -326,11 +344,14 @@ for directory in tokenizers:
     tokenizer = AutoTokenizer.from_pretrained(resource_path(directory), local_files_only=True)
     assert tokenizer.decode(tokenizer.encode('Hello.', add_special_tokens=False)) == 'Hello.'
 for name in workers:
+    if openvino:
+        subprocess.run([sys.executable, '-m', 'muse_inference._openvino_worker', '--help'], check=True)
+        continue
     worker = subprocess.run([str(native_dir() / name), '--help'], capture_output=True, text=True)
     assert worker.returncode in (0, 1) and 'prefix_checkpoint_prompt_end' in worker.stdout + worker.stderr, worker.stderr
 assert subprocess.check_output(['muse-inference', '--version'], text=True).strip() == version('muse-inference')
 subprocess.run(['muse-inference', 'serve', '--help'], check=True)
-print('Wheel installed and native worker started without source/build tools or PyTorch.')
+print('Wheel installed and worker started without source/build tools or PyTorch.')
 """
 
 

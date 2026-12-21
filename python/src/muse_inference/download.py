@@ -63,7 +63,9 @@ class PulledModel(ModelExport):
 
 
 def served_engines() -> set[str]:
-    """The engines this installation's worker runs: the ROCm wheel runs only the native engine."""
+    """The catalog engines this build serves. OpenVINO takes local IR directories."""
+    if installed_backend() == "openvino":
+        return set()
     from .glimmer import NATIVE_BACKENDS
 
     return {"native"} if installed_backend() in NATIVE_BACKENDS else {"pte"}
@@ -137,6 +139,8 @@ def _model_source(
     version: str, variant: str | None = None, *, servable: bool = True, selected: PulledModel | None = None,
 ) -> ModelSource:
     """The catalog source of a model version and variant; servable checks this build can run it (pull, not remove)."""
+    if servable and installed_backend() == "openvino":
+        raise ValueError(missing_model_hint())
     catalog = load_catalog()
     requested_name = version
     version = catalog.resolve(version)
@@ -215,6 +219,8 @@ def _check_servable(model: str, export: str) -> None:
 
 def missing_model_hint() -> str:
     """What serve asks for when no model is set or pulled: this build's catalog route or a local model."""
+    if installed_backend() == "openvino":
+        return "This OpenVINO build requires a local Glimmer IR. Run muse-inference serve --model /path/to/export."
     if installed_backend() == "rocm":
         return "Run muse-inference pull glimmer or pass --model /path/to/model.ptn."
     return "Run muse-inference pull glimmer or pass --model /path/to/model.pte."
@@ -330,6 +336,9 @@ def _served_choice(export: ModelExport) -> dict:
 
 
 def list_models(version: str | None = None) -> None:
+    if installed_backend() == "openvino":
+        print(missing_model_hint())
+        return
     catalog = load_catalog()
     versions = catalog.models
     if version is not None:

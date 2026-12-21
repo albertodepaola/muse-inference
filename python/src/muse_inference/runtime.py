@@ -19,7 +19,7 @@ from .catalog import DFLASH_DRAFTS, is_model
 from .config import Settings
 from .glimmer import server_options as server_options
 from .glimmer import supports_images as supports_images
-from .resources import native_dir, served_model_suffix
+from .resources import OPENVINO_MODEL, native_dir, served_model_suffix
 
 MINIMUM_MACOS = (26, 2)
 
@@ -106,6 +106,8 @@ def resolve_model(path: Path) -> Path:
             if file.is_file() and is_model(file.name)
         )
         if not models:
+            if (path / OPENVINO_MODEL).is_file():
+                return path / OPENVINO_MODEL
             raise ValueError(f"No .pte or .ptn file found directly in {path}.")
         # A folder holding one export per build gives each build its own format.
         served = [file for file in models if file.suffix == served_model_suffix()]
@@ -119,7 +121,7 @@ def resolve_model(path: Path) -> Path:
         return models[0]
     if path.name in DFLASH_DRAFTS:
         raise ValueError(f"{path} is a DFlash draft. Pass the model next to it with --model.")
-    if not path.is_file() or not is_model(path.name):
+    if not path.is_file() or not (is_model(path.name) or path.name == OPENVINO_MODEL):
         raise ValueError(
             f"Expected an existing .pte or .ptn file or export directory: {path}.\n"
             "Run muse-inference pull --list to choose a model to download, "
@@ -138,6 +140,10 @@ def serve(
     queue_requests: bool = False,
 ) -> None:
     check_platform()
+    if model.name != OPENVINO_MODEL and glimmer.installed_backend() == "openvino":
+        from .download import missing_model_hint
+
+        raise ValueError(missing_model_hint())
     with ExitStack() as stack:
         listeners = [listener] if listener is not None else []
         if listener is None:
@@ -154,7 +160,7 @@ def serve(
                         raise
             if not listeners:
                 raise OSError(f"No supported listening addresses for {settings.host!r}")
-        if not (native_dir() / settings.worker).is_file():
+        if model.name != OPENVINO_MODEL and not (native_dir() / settings.worker).is_file():
             raise ValueError("Native runtime missing. Reinstall muse-inference.")
         import uvicorn
 
