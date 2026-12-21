@@ -4,7 +4,14 @@ This standalone kit covers both targets, both assistants and the OpenVINO GenAI 
 
 [Verification results](VERIFICATION.md) cover the clean 1.0 release and a fresh rebuild of all 29 locally converted files. Check the kit itself with `sha256sum -c SHA256SUMS`.
 
-This branch supplies the conversion kit only. Install the server from the [OpenVINO PR branch](https://github.com/albertodepaola/muse-inference/tree/feat/openvino-genai) in a separate checkout. Run the commands in this guide from `scripts/openvino` in the kit checkout.
+Run the commands in this guide from `scripts/openvino` in the kit checkout. Install Muse from a separate checkout. Both branches use the same exports.
+
+| What to check | Muse branch | Client |
+| --- | --- | --- |
+| GenAI serving, media and concurrency on 1.0 and 1.5 | [feat/openvino-genai](https://github.com/albertodepaola/muse-inference/tree/feat/openvino-genai) | `smoke.py` and `benchmark.py` |
+| Experimental 1.5 text at 1M, one client | [feat/openvino-long-context](https://github.com/albertodepaola/muse-inference/tree/feat/openvino-long-context) | `check_context.py` |
+
+GenAI defaults to 8,192 positions. The largest validated retrieval windows were 131,072 for one client and 32,768 per client with four requests. The 1M check requires the follow-up branch.
 
 For a quick check with existing exports, skip the build and download. Point the verifier at a directory containing `exports/target15` and `exports/draft15` and run `python3 reproduce.py verify --version 1.5 --root "$HOME/glimmer-data"`. For the long-context test alone you can use an existing 1.5 target directly with [check_context.py](check_context.py).
 
@@ -72,7 +79,7 @@ The benchmark requests greedy, forced 256-token completions after a 64-token war
 
 ## Optional Glimmer 1.5 long-context check
 
-Use the installed Muse wheel with `--openvino-windowed` support. Only the 1.5 target is needed for this check. The test starts a local text-only server on port 8124 and stops it when finished. Stop the previous server first. Choose a fresh log path for each run.
+Install the [long-context follow-up](https://github.com/albertodepaola/muse-inference/tree/feat/openvino-long-context) in a fresh environment. Confirm that `muse-inference serve --help` lists `--openvino-windowed`. The GenAI branch does not include this flag. Only the 1.5 target is needed for this check. The test starts a local text-only server on port 8124 and stops it when finished. Stop the previous server first. Choose a fresh log path for each run.
 
 ```sh
 data="$HOME/glimmer-data"
