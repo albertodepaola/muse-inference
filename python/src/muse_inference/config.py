@@ -46,14 +46,13 @@ class Settings(BaseModel):
     native_cpu_threads: int = Field(default=0, ge=0)
     native_kv_storage: Literal["fp16", "q4_1"] = "fp16"
     native_vision_ptn: str | None = None
-    openvino_windowed: bool = False
 
 
 # [backends.native] holds the settings of .ptn models, under these names, whatever the platform.
 NATIVE_SETTINGS = {"device": "native_device", "kv_cache": "native_kv_storage", "dflash": "native_dflash",
                    "dflash_draft": "dflash_draft"}
 OPENVINO_SETTINGS = {
-    "context", "concurrency", "prefix_cache_entries", "dflash", "dflash_draft", "dflash_n_draft", "windowed"
+    "context", "concurrency", "prefix_cache_entries", "dflash", "dflash_draft", "dflash_n_draft"
 }
 # Test knobs for .ptn models: command-line options only, never config settings.
 COMMAND_LINE_ONLY = {
@@ -110,8 +109,6 @@ def backend_overrides(path: Path) -> tuple[dict, dict]:
         unknown = section.keys() - Settings.model_fields.keys()
         if unknown:
             raise ValueError(f"Unknown setting in [backends.{name}]: {', '.join(sorted(unknown))}")
-    if "windowed" in openvino:
-        openvino["openvino_windowed"] = openvino.pop("windowed")
     ir_values = values | openvino
     backend = "cuda" if platform.system() == "Linux" else "metal"
     values.update(groups.get(backend, {}))

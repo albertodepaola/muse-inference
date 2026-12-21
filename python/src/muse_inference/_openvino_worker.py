@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Serve an OpenVINO pipeline behind the Muse multiplexed JSONL worker protocol."""
+"""One OpenVINO GenAI pipeline behind the Muse multiplexed JSONL worker protocol."""
 
 from __future__ import annotations
 
@@ -32,9 +32,6 @@ class Generation:
     ids: list[int] = field(default_factory=list)
     reason: str = "stop"
     cancelled: bool = False
-    limit: int = 0
-    stops: tuple[str, ...] = ()
-    suffix: str = ""
 
 
 def render(request, tokenizer, processor=None):
@@ -111,9 +108,8 @@ class Worker:
         self.tokenizer = tokenizer
         self.args = args
         self.output = output
-        self.windowed = getattr(args, "windowed", False)
         self.processor = json.loads((args.target / "preprocessor_config.json").read_text())
-        self.video_processor = None if self.windowed else video_processor(args.target, config)
+        self.video_processor = video_processor(args.target, config)
         self.hidden_size = config["text_config"]["hidden_size"]
         self.active: dict[int, Generation] = {}
         self.sessions: set[str] = set()
@@ -167,10 +163,6 @@ class Worker:
             self.send(request_id=rid, error="Session is active", code="session_busy")
             return
         try:
-            if self.windowed and any(
-                "image" in part or "video" in part for part in request.get("prompt_segments", ())
-            ):
-                raise ValueError("OpenVINO windowed prefill accepts text only")
             prompt, images, videos = render(request, self.tokenizer, self.video_processor)
             # The prompt already contains one token per media sentinel.
             extra = sum(image_positions(t.shape[2], t.shape[1], self.processor) - 1 for t in images)
@@ -178,8 +170,7 @@ class Worker:
         except (OSError, ValueError) as error:
             self.send(request_id=rid, error=str(error), code="invalid_argument")
             return
-        ids = self.tokenizer.encode(prompt, add_special_tokens=False).ids
-        count = len(ids) + extra
+        count = len(self.tokenizer.encode(prompt, add_special_tokens=False).ids) + extra
         room = self.args.context - count
         limit = request["max_new_tokens"]
         if limit < 0 or request.get("max_new_tokens_is_default"):
@@ -196,9 +187,8 @@ class Worker:
             return
         # Before chunked GPU prefill, GenAI's Glimmer embedder and SequenceGroup
         # can hold three full [prompt, hidden] float32 buffers in host RAM.
-        # The windowed runtime only embeds one chunk at a time.
-        rows = min(count, self.pipeline.chunk_size) if self.windowed else count
-        required = 3 * rows * self.hidden_size * 4
+        # Check before add_request while the worker can still reject the prompt.
+        required = 3 * count * self.hidden_size * 4
         available = host_headroom()
         if available is not None and required + 512 * 1024**2 > available:
             self.send(
@@ -209,9 +199,7 @@ class Worker:
             )
             return
         config = sampling(genai, request, limit, self.args.width)
-        if self.windowed:
-            handle = self.pipeline.generate(ids, config)
-        elif videos:
+        if videos:
             handle = self.pipeline.add_request(
                 rid,
                 prompt,
@@ -232,8 +220,6 @@ class Worker:
             count,
             session,
             config.ignore_eos,
-            limit=limit,
-            stops=tuple(request.get("stop") or ()),
         )
 
     def command(self, request):
@@ -244,8 +230,7 @@ class Worker:
             pending = self.active.get(request["target_request_id"])
             if pending:
                 pending.cancelled = True
-                if not self.windowed:
-                    pending.handle.cancel()
+                pending.handle.cancel()
             self.send(request_id=rid, cancelled=True)
         elif op == "generate":
             try:
@@ -261,9 +246,8 @@ class Worker:
         prefill = first - gen.started
         decode = now - first
         count = len(gen.ids)
-        reused = 0
-        prefilled = 0 if gen.cancelled else gen.prompt_tokens
-        if not self.windowed and not gen.cancelled:
+        reused = prefilled = 0
+        if not gen.cancelled:
             metrics = gen.handle.get_perf_metrics()
             gen.prompt_tokens = metrics.get_num_input_tokens() or gen.prompt_tokens
             reused = min(metrics.get_num_prefix_cache_hit_tokens(), gen.prompt_tokens)
@@ -288,41 +272,12 @@ class Worker:
     def drain(self, rid, gen):
         # A failed handle can throw on read. Other streams share the pipeline.
         try:
-            if self.windowed:
-                self._advance_windowed(rid, gen)
-            else:
-                self._read(rid, gen)
+            self._read(rid, gen)
         except (RuntimeError, ValueError, OverflowError) as error:
             del self.active[rid]
-            if not self.windowed and gen.handle.get_status().name == "RUNNING":
+            if gen.handle.get_status().name == "RUNNING":
                 gen.handle.cancel()
             self.send(request_id=rid, error=str(error), code="generation_failed")
-
-    def _advance_windowed(self, rid, gen):
-        # Each call advances at most one prefill chunk or one decoded token.
-        # The control pipe is polled between calls, including before first output.
-        if not gen.cancelled:
-            try:
-                token = next(gen.handle)
-            except StopIteration as exc:
-                raise RuntimeError("OpenVINO stopped before the token limit") from exc
-            if token is None:
-                return
-            if gen.ignore_eos or token not in EOS:
-                gen.ids.append(token)
-                text = gen.decoder.step(self.tokenizer, token) or ""
-                if text:
-                    gen.first = gen.first or time.monotonic()
-                    self.send(request_id=rid, token=text)
-                tail = gen.suffix + text
-                if not any(stop in tail for stop in gen.stops):
-                    if gen.stops:
-                        gen.suffix = tail[-max(map(len, gen.stops)):]
-                    if len(gen.ids) < gen.limit:
-                        return
-                    gen.reason = "length"
-        self.finish(rid, gen)
-        del self.active[rid]
 
     def _read(self, rid, gen):
         handle = gen.handle
@@ -361,14 +316,11 @@ class Worker:
                 self.finish(rid, gen)
             del self.active[rid]
 
-    def busy(self) -> bool:
-        return bool(self.active) or (not self.windowed and self.pipeline.has_non_finished_requests())
-
     def run(self):
         self.send(
             ready=True,
             multiplexed=True,
-            supports_image=not self.windowed,
+            supports_image=True,
             supports_video=self.video_processor is not None,
             supports_ignore_eos=True,
             default_stop_strings=["<|end_of_text|>", "<|eot|>"],
@@ -378,7 +330,7 @@ class Worker:
         # Run all GenAI mutations on one thread. A partial image upload must not block decode.
         pending = bytearray()
         while True:
-            busy = self.busy()
+            busy = self.active or self.pipeline.has_non_finished_requests()
             if select.select([0], [], [], 0 if busy else None)[0]:
                 chunk = os.read(0, 65536)
                 if not chunk:
@@ -388,9 +340,8 @@ class Worker:
                 for part in parts[1:]:
                     self.command(json.loads(pending))
                     pending = bytearray(part)
-            if self.busy():
-                if not self.windowed:
-                    self.pipeline.step()
+            if self.active or self.pipeline.has_non_finished_requests():
+                self.pipeline.step()
                 for rid, gen in list(self.active.items()):
                     self.drain(rid, gen)
 
@@ -430,10 +381,7 @@ def main():
     parser.add_argument("--context", type=int, required=True)
     parser.add_argument("--concurrency", type=int, required=True)
     parser.add_argument("--prefix-cache", action="store_true")
-    parser.add_argument("--windowed", action="store_true")
     args = parser.parse_args()
-    if args.windowed and (args.draft or args.width or args.prefix_cache or args.concurrency != 1):
-        parser.error("Windowed prefill requires one slot, no prefix reuse and no assistant")
     # GenAI's native logger can write to fd 1. Reserve the original pipe for JSONL.
     output = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)
@@ -449,14 +397,6 @@ def main():
         ov.Core().get_property("GPU", "FULL_DEVICE_NAME"),
         file=sys.stderr,
     )
-    if args.windowed:
-        from ._openvino_windowed import WindowedModel
-
-        config = json.loads((args.target / "config.json").read_text())
-        pipeline = WindowedModel(args.target, config["text_config"], args.context)
-        tokenizer = Tokenizer.from_file(str(args.target / "tokenizer.json"))
-        Worker(pipeline, tokenizer, args, output, config).run()
-        return
     scheduler = scheduler_config(genai, args)
     with tempfile.TemporaryDirectory(prefix="muse-openvino-") as directory:
         config = stage_ir(Path(directory), args.target, args.draft, args.width)

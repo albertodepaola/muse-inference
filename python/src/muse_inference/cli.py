@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "openvino_windowed",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
 })
 
 
@@ -176,11 +176,6 @@ by the client on each request.""",
     command.add_argument(
         "--device-optimized-linears", action=argparse.BooleanOptionalAction, default=None,
         help=f"Mac: run the Helion linear kernels a model was exported with (default: {default_value('device_optimized_linears')})",
-    )
-    command.add_argument(
-        "--openvino-windowed", action=argparse.BooleanOptionalAction, default=None,
-        help="Experimental Glimmer 1.5 text-only OpenVINO prefill with bounded sliding caches "
-        "(one client, no prefix reuse or drafting)",
     )
     command.add_argument(
         "--native-device",
@@ -342,8 +337,6 @@ def main(argv: list[str] | None = None) -> int:
                 "helion_attention is Mac-only. On CUDA use [backends.cuda] helion_kernels "
                 "or serve --helion-kernels / --no-helion-kernels."
             )
-        if settings.openvino_windowed and model.name != OPENVINO_MODEL:
-            raise ValueError("--openvino-windowed requires a Glimmer 1.5 OpenVINO export")
         if model.name == OPENVINO_MODEL:
             from ._openvino import settings_for_export
 
