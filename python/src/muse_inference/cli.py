@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import Settings, config_overrides, load_defaults, load_settings
+from .config import Settings, backend_overrides, load_defaults, load_settings
 from .resources import OPENVINO_MODEL, resource_path
 
 CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
@@ -285,11 +285,12 @@ def main(argv: list[str] | None = None) -> int:
 
         from .runtime import check_platform, resolve_model, serve
 
-        values = config_overrides(args.config) if args.config else {}
-        values.update({
+        values, ir_values = backend_overrides(args.config) if args.config else ({}, {})
+        flags = {
             key: value for key, value in vars(args).items()
             if key in Settings.model_fields and value is not None
-        })
+        }
+        values.update(flags)
         settings = load_settings(values)
         if script is not None:
             from .launch import launch_script, reusable_server
@@ -339,7 +340,10 @@ def main(argv: list[str] | None = None) -> int:
         if model.name == OPENVINO_MODEL:
             from ._openvino import settings_for_export
 
-            settings = settings_for_export(model, values, args.dflash_draft)
+            ir_values.update(flags)
+            if args.dflash_draft and args.dflash is None:
+                ir_values["dflash"] = True
+            settings = settings_for_export(model, ir_values)
         elif model.suffix == ".ptn":
             settings = settings.model_copy(update={"dflash": ptn_dflash(model, settings, values, args, pulled)})
         elif settings.dflash_draft and not args.dflash_draft:

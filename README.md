@@ -186,7 +186,7 @@ With a vision-capable model such as the ROCm default:
 print(g.generate("What's in this photo?", image="photo.jpg"))
 ```
 
-With a video-capable Glimmer 1.5 MLX artifact, save this as `describe.py`:
+For a video-capable Glimmer 1.5 MLX artifact or [OpenVINO export](docs/openvino.md#images-and-video), save this as `describe.py`.
 
 ```python
 import sys
@@ -198,6 +198,8 @@ print(Client().generate("What happens in this clip?", video=sys.argv[1]))
 ```sh
 muse-inference serve --model /path/to/model.pte --no-dflash describe.py -- clip.mp4
 ```
+
+For OpenVINO, pass the target export directory to `--model`.
 
 ### 4. HTTP API
 

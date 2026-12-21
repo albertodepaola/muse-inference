@@ -1,6 +1,6 @@
 # Glimmer on Intel GPUs with OpenVINO GenAI
 
-Serve a local Glimmer 1.0 or 1.5 OpenVINO export through the Muse API. Both releases support text, PNG and JPEG images, tool calls, streaming and concurrent requests. You can run the target alone or add the matching DFlash or DFlash2 assistant.
+Serve a local Glimmer 1.0 or 1.5 OpenVINO export through the Muse API. Both releases support text, PNG and JPEG images, tool calls, streaming and concurrent requests. Glimmer 1.5 also accepts MP4 video. You can run the target alone or add the matching DFlash or DFlash2 assistant.
 
 ## Install from source
 
@@ -31,6 +31,22 @@ muse-inference serve --model /models/target --context 8192 --concurrency 4 \
 
 The assistant is optional. Passing its directory enables drafting. `--no-dflash` disables it. The draft width defaults to three proposals per step. Zero selects the export's block size minus one. Set the width at startup for all clients.
 
+For a shared TOML file, put the model path at the top level and use `[backends.openvino]` for the IR settings. Run `muse-inference serve --config glimmer.toml`. This example shows all six supported settings in that table.
+
+```toml
+model = "/models/target"
+
+[backends.openvino]
+context = 8192
+concurrency = 4
+prefix_cache_entries = 8
+dflash = true
+dflash_draft = "/models/assistant"
+dflash_n_draft = 3
+```
+
+Command-line options override the OpenVINO table, which overrides top-level values. The CUDA, Metal and native tables apply to ExecuTorch models. Remove the assistant path and set `dflash = false` to use only the target.
+
 Use the ID returned by `/v1/models`. The defaults are `glimmer_1_5` for 1.5 and `muse-glimmer-30B` for 1.0.
 
 ```sh
@@ -40,11 +56,32 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
     -d '{"model":"glimmer_1_5","messages":[{"role":"user","content":"What is 15 percent of 240?"}],"reasoning_effort":"low","temperature":0,"max_tokens":512}'
 ```
 
+## Images and video
+
+While the server runs, use the existing Python client. With a Glimmer 1.5 target, try the following in a second terminal.
+
+```python
+from muse_inference import Client
+
+client = Client(model="glimmer_1_5")
+print(client.generate("What is in this photo?", image="photo.jpg"))
+print(client.generate("What changes between the first and last frames?", video="clip.mp4"))
+```
+
+The client sends local MP4 bytes as an inline `video_url`. The worker enables video when the target includes the 1.5 video compression settings, the matching `processor_config.json` and PyAV from the OpenVINO extra. It accepts one MP4 with a single video stream and a known frame count and duration. Audio is ignored. Use a short clip under the client's 20 MiB limit.
+
+The worker decodes frames in presentation order and selects complete pairs across the clip. The tested processor requests two frames per second, up to 600 frames and 256 visual tokens per pair. Each pair also consumes timestamp and delimiter tokens. The worker checks the expanded prompt against `--context`. For a longer clip, increase the context or shorten the clip. The decoder also limits source frames to 18,000, frame size to 32 megapixels, and the total pixel counts to 8,589,934,592 before sampling and 100,663,296 after scaling.
+
 ## Prepare the exports
 
-Each target needs the Glimmer configuration, generation and preprocessor settings, tokenizer JSON, and OpenVINO XML and BIN pairs for the language model, text and vision embeddings, tokenizer and detokenizer. Glimmer 1.0 has a [prebuilt INT4 target](https://huggingface.co/OpenVINO/Muse-Glimmer-30B-int4-ov). For Glimmer 1.5, use the [target](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) and its [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant). Glimmer 1.0 uses the [original DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant).
+Each target needs the Glimmer configuration, generation and preprocessor settings, tokenizer JSON, and OpenVINO XML and BIN pairs for the language model, text and vision embeddings, tokenizer and detokenizer. These are the tested snapshots. Use the original Glimmer 1.0 target directly.
 
-To convert local snapshots, use a separate environment for Optimum Intel. The tested converter used Optimum Intel 2.4.1, Transformers 5.15.0, NNCF 3.5.0 and OpenVINO 2026.5.1. Use empty output directories.
+| Release | Target | Assistant |
+| --- | --- | --- |
+| 1.0 | [OpenVINO INT4](https://huggingface.co/OpenVINO/Muse-Glimmer-30B-int4-ov/tree/53a0450269262f068d5b39088faf79379efb0656) | [DFlash](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant/tree/e8192f3a8f617f74be2ce220360c89ef4789f39f) |
+| 1.5 | [Meta Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa) | [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/tree/f8417c127ef82fd30337acd210ea2a89c9f9f65c) |
+
+To convert local snapshots, use a separate environment for Optimum Intel. The tested converter used Optimum Intel 2.4.1, Transformers 5.15.0, NNCF 3.5.0 and OpenVINO 2026.5.1. Use empty output directories. The first command converts the 1.5 target. The second converts the assistant for either release.
 
 ```sh
 optimum-cli export openvino -m /snapshots/target --task image-text-to-text \
@@ -60,6 +97,16 @@ The assistant needs a `token_type_ids` input. DFlash2 also requires the exported
 
 Muse retains its existing API server, chat templates, tool parsing and session history. It starts a Python worker using the same multiplexed request protocol as the compiled workers. The child runs one GenAI `ContinuousBatchingPipeline` on `GPU`, including the optional draft model. No separate model server is required.
 
-The scheduler uses a 3 GB KV cache and the requested concurrency. Target-only serving uses a 2,048-token batch budget. At the GenAI 2026.5.1 default of 256 tokens, Glimmer 1.5 could return an empty image answer when three text requests were already active. The batch budget is independent of the per-request context, tested at 8,192 tokens.
+### Context and concurrency
 
-For Glimmer 1.5, prefix caching defaults to off because repeated image requests can return empty responses with GenAI 2026.5.1. Keep `--prefix-cache-entries 0` for multimodal use. A positive value enables prefix caching for the pipeline. GenAI controls block eviction and cannot enforce an exact entry count. Video, native KV formats and CPU offload are unsupported.
+The default context is 8,192 tokens per request, including media, the chat template and output. GenAI shares the KV cache among active requests and divides it between target and assistant when drafting. The scheduler requests 3 GB for up to 65,536 tokens of combined context (`--context` times `--concurrency`) and 5 GB above that. A larger context limit cannot guarantee enough GPU memory to fill every session. Reduce concurrency or shorten the prompt if the cache runs out.
+
+On a 32 GB B70, both releases handled a single 130,816-token text prompt with 256 output tokens reserved, with and without an assistant. Use `--context 131072` for that window. Older 1.0 exports can have a 65,536-token limit. Long prompts can finish sooner with `--no-dflash` because both models have to process the prompt when drafting.
+
+Long prompts need free host RAM as well as GPU memory. GenAI 2026.5.1 can hold three full float32 prompt embeddings before GPU prefill. For these exports that is about 9.7 GiB for a 128K prompt. The worker checks the estimated peak plus 512 MiB against available host RAM and the visible cgroup v2 budget before adding a request. Under pressure it can return an invalid-argument response. Reduce the prompt length or concurrency. This estimate cannot guarantee that a request will fit, especially with other processes using memory.
+
+When drafting with prefix caching in windows up to 8,192 tokens, the scheduler uses 256-token batches. Other configurations use 2,048 tokens to reduce the number of prefill steps for long prompts. A reply limited to one token finishes during prefill. In that case GenAI can reuse only the prefix processed by both target and assistant before the last step. An identical prompt that fits in one step can therefore report zero cache hits on repeat.
+
+For Glimmer 1.5, the worker sets the GPU property `ACTIVATIONS_SCALE_FACTOR` to 32. With the export defaults, GenAI 2026.5.1 could emit only token zero for repeated images or for an image split between prefill steps. This is a runtime setting. The exported weights and configuration stay unchanged.
+
+Prefix caching is enabled by default. Set `--prefix-cache-entries 0` to disable it. Any positive value enables caching for the pipeline. GenAI controls block eviction and cannot enforce an exact entry count. Native KV formats and CPU offload are unsupported.

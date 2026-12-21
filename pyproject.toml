@@ -31,6 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "build>=1.2,<2", "setuptools>=77", "wheel>=0.45", "ruff>=0.9"]
 openvino = [
+  "av>=16,!=18.1.0,!=19.0.0,!=19.0.1,<20",
   "openvino==2026.5.1",
   "openvino-genai==2026.5.1.0",
   "openvino-tokenizers==2026.5.1.0",

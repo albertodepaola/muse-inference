@@ -51,6 +51,9 @@ class Settings(BaseModel):
 # [backends.native] holds the settings of .ptn models, under these names, whatever the platform.
 NATIVE_SETTINGS = {"device": "native_device", "kv_cache": "native_kv_storage", "dflash": "native_dflash",
                    "dflash_draft": "dflash_draft"}
+OPENVINO_SETTINGS = {
+    "context", "concurrency", "prefix_cache_entries", "dflash", "dflash_draft", "dflash_n_draft"
+}
 # Test knobs for .ptn models: command-line options only, never config settings.
 COMMAND_LINE_ONLY = {
     "native_dflash_on_cpu": "--native-dflash-on-cpu",
@@ -60,12 +63,21 @@ COMMAND_LINE_ONLY = {
 }
 
 
-def _read_config(path: Path) -> dict:
+def backend_overrides(path: Path) -> tuple[dict, dict]:
+    """Read once, keeping ExecuTorch and IR options separate until the model is resolved."""
+    if not path.is_file():
+        raise ValueError(f"Configuration file does not exist: {path}")
     with path.open("rb") as file:
         values = tomllib.load(file)
     groups = values.pop("backends", {})
     if not isinstance(groups, dict):
-        raise ValueError("Expected [backends.metal], [backends.cuda] or [backends.native] tables")
+        raise ValueError("Expected [backends.metal], [backends.cuda], [backends.native] or [backends.openvino] tables")
+    openvino = groups.pop("openvino", {})
+    if not isinstance(openvino, dict):
+        raise ValueError("Invalid backend config 'openvino'. Use a [backends.openvino] table.")
+    unknown = openvino.keys() - OPENVINO_SETTINGS
+    if unknown:
+        raise ValueError(f"Unknown setting in [backends.openvino]: {', '.join(sorted(unknown))}")
     native = groups.pop("native", {})
     if not isinstance(native, dict):
         raise ValueError("Invalid backend config 'native'. Use a [backends.native] table.")
@@ -85,34 +97,34 @@ def _read_config(path: Path) -> dict:
             if key in native_names:
                 short = native_names[key]
                 if short == key:
-                    raise ValueError(f"Move {key} into the [backends.native] table.")
+                    raise ValueError(f"Move {key} into the [backends.native] table or [backends.openvino] for an IR.")
                 raise ValueError(f"Set {key} as {short} in the [backends.native] table.")
             if key in NATIVE_SETTINGS and key not in Settings.model_fields:
                 raise ValueError(f"{key} is a setting of .ptn models: put it in the [backends.native] table.")
     for name, section in groups.items():
         if name not in {"metal", "cuda"} or not isinstance(section, dict):
             raise ValueError(
-                f"Invalid backend config {name!r}. Use [backends.metal], [backends.cuda] or [backends.native]."
+                f"Invalid backend config {name!r}. Use [backends.metal], [backends.cuda], [backends.native] or [backends.openvino]."
             )
         unknown = section.keys() - Settings.model_fields.keys()
         if unknown:
             raise ValueError(f"Unknown setting in [backends.{name}]: {', '.join(sorted(unknown))}")
+    ir_values = values | openvino
     backend = "cuda" if platform.system() == "Linux" else "metal"
     values.update(groups.get(backend, {}))
     values.update({NATIVE_SETTINGS[key]: value for key, value in native.items()})
     if values.get("dflash_draft") == "":
         values["dflash_draft"] = None
-    return values
+    return values, ir_values
 
 
 def load_defaults() -> dict:
-    return _read_config(resource_path("default_config.toml"))
+    return config_overrides(resource_path("default_config.toml"))
 
 
 def config_overrides(path: Path) -> dict:
-    if not path.is_file():
-        raise ValueError(f"Configuration file does not exist: {path}")
-    return _read_config(path)
+    values, _ = backend_overrides(path)
+    return values
 
 
 def family_reasoning_efforts(tokenizer: str) -> list[str] | None:

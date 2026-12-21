@@ -4,7 +4,8 @@
 # Serving defaults. Top-level settings apply to every model; [backends.metal] (macOS)
 # or [backends.cuda] (Linux) overrides them on that platform, within this file or a
 # --config file, except that a .ptn takes dflash, device, kv_cache and dflash_draft
-# from [backends.native] only. device, kv_cache and dflash_draft are refused outside it.
+# from [backends.native] only. OpenVINO IR exports use top-level settings and
+# [backends.openvino] from --config. See docs/openvino.md for the supported keys.
 # Precedence: CLI flags > explicit --config file > pulled model defaults > this file.
 # Relative model paths use the current directory. Relative tokenizer paths use
 # the package resources. Worker names refer to executables in the package.

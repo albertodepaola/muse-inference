@@ -4,10 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import io
 import json
-import math
 import os
 import select
 import sys
@@ -17,7 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ._openvino_ir import stage_ir
+from ._openvino_ir import RELEASE_BY_CONTEXT, stage_ir
+from ._openvino_media import image_positions, image_tensor, video_processor, video_tensor
 
 EOS = {200001, 200008}  # end of text and end of turn. EOM separates reasoning and tool messages.
 
@@ -36,42 +34,9 @@ class Generation:
     cancelled: bool = False
 
 
-def image_tensor(image: dict):
-    import numpy as np
-    import openvino as ov
-    from PIL import Image
-
-    data = base64.b64decode(image["data"], validate=True)
-    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG")) as source:
-        if source.width * source.height > 32 * 1024 * 1024:
-            raise ValueError("Image exceeds 32 megapixels")
-        pixels = np.asarray(source.convert("RGB"), dtype=np.uint8)
-        return ov.Tensor(pixels[None, ...], shared_memory=False)
-
-
-def image_positions(width: int, height: int, processor: dict) -> int:
-    """Count positions after GenAI expands the image sentinel to a patch grid."""
-    patch = processor["patch_size"] * processor["merge_size"]
-    limit = processor["max_image_tokens"]
-    rows, cols = height / patch, width / patch
-    if rows * cols > limit:
-        rows = math.sqrt(limit * height / width)
-        cols = rows * width / height
-    grids = [
-        (h, w)
-        for h in (math.floor(rows), math.ceil(rows))
-        for w in (math.floor(cols), math.ceil(cols))
-        if h >= 1 and w >= 1 and h * w <= limit
-    ]
-    if not grids:
-        raise ValueError("Image aspect ratio is outside the Glimmer patch budget")
-    h, w = min(grids, key=lambda grid: abs(grid[0] / grid[1] - height / width))
-    return h * w + 2  # One start and one end marker.
-
-
-def render(request, tokenizer):
+def render(request, tokenizer, processor=None):
     """The parent already rendered the Glimmer template, including tool and reasoning markers."""
-    images, parts = [], ["<|begin_of_text|>"]
+    images, videos, parts = [], [], ["<|begin_of_text|>"]
     if "prompt" in request:
         parts.append(request["prompt"])
     else:
@@ -83,9 +48,14 @@ def render(request, tokenizer):
             elif "image" in segment:
                 images.append(image_tensor(segment["image"]))
                 parts.append("<|image|>")
+            elif "video" in segment:
+                if processor is None or videos:
+                    raise ValueError("Expected one MP4 video with a Glimmer 1.5 video export")
+                videos.append(video_tensor(segment["video"], processor, tokenizer))
+                parts.append("<|video|>")
             else:
                 raise ValueError("Unsupported Glimmer prompt segment")
-    return "".join(parts), images
+    return "".join(parts), images, videos
 
 
 def sampling(genai, request: dict, limit: int, width: int):
@@ -108,13 +78,39 @@ def sampling(genai, request: dict, limit: int, width: int):
     return config
 
 
+def host_headroom(meminfo=Path("/proc/meminfo"), cgroup=Path("/sys/fs/cgroup")):
+    """Estimate bytes available for prompt embeddings, including a container's cgroup v2 limit."""
+    limits = []
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                limits.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        limit = int((cgroup / "memory.max").read_text())
+        used = int((cgroup / "memory.current").read_text())
+        # Model pages in the inactive file cache can be reclaimed.
+        for line in (cgroup / "memory.stat").read_text().splitlines():
+            if line.startswith("inactive_file "):
+                used -= int(line.split()[1])
+                break
+        limits.append(limit - max(0, used))
+    except (OSError, ValueError, IndexError):
+        pass  # No visible memory controller or memory.max is "max".
+    return min(limits, default=None)
+
+
 class Worker:
-    def __init__(self, pipeline, tokenizer, args, output):
+    def __init__(self, pipeline, tokenizer, args, output, config):
         self.pipeline = pipeline
         self.tokenizer = tokenizer
         self.args = args
         self.output = output
         self.processor = json.loads((args.target / "preprocessor_config.json").read_text())
+        self.video_processor = video_processor(args.target, config)
+        self.hidden_size = config["text_config"]["hidden_size"]
         self.active: dict[int, Generation] = {}
         self.sessions: set[str] = set()
 
@@ -167,11 +163,12 @@ class Worker:
             self.send(request_id=rid, error="Session is active", code="session_busy")
             return
         try:
-            prompt, images = render(request, self.tokenizer)
-            # The VLM adds one pair of markers around each image's visual tokens.
+            prompt, images, videos = render(request, self.tokenizer, self.video_processor)
+            # The prompt already contains one token per media sentinel.
             extra = sum(image_positions(t.shape[2], t.shape[1], self.processor) - 1 for t in images)
+            extra += sum(v.positions - 1 for v in videos)
         except (OSError, ValueError) as error:
-            self.send(request_id=rid, error=str(error), code="invalid_image")
+            self.send(request_id=rid, error=str(error), code="invalid_argument")
             return
         count = len(self.tokenizer.encode(prompt, add_special_tokens=False).ids) + extra
         room = self.args.context - count
@@ -188,8 +185,32 @@ class Worker:
                 ),
             )
             return
+        # Before chunked GPU prefill, GenAI's Glimmer embedder and SequenceGroup
+        # can hold three full [prompt, hidden] float32 buffers in host RAM.
+        # Check before add_request while the worker can still reject the prompt.
+        required = 3 * count * self.hidden_size * 4
+        available = host_headroom()
+        if available is not None and required + 512 * 1024**2 > available:
+            self.send(
+                request_id=rid,
+                error="Insufficient host memory for Glimmer prompt embeddings. "
+                "Shorten the prompt or reduce concurrency.",
+                code="invalid_argument",
+            )
+            return
         config = sampling(genai, request, limit, self.args.width)
-        handle = self.pipeline.add_request(rid, prompt, images, config)
+        if videos:
+            handle = self.pipeline.add_request(
+                rid,
+                prompt,
+                images,
+                [v.tensor for v in videos],
+                [],
+                config,
+                videos_metadata=[v.metadata for v in videos],
+            )
+        else:
+            handle = self.pipeline.add_request(rid, prompt, images, config)
         if session:
             self.sessions.add(session)
         self.active[rid] = Generation(
@@ -222,18 +243,28 @@ class Worker:
     def finish(self, rid, gen):
         now = time.monotonic()
         first = gen.first or now
+        prefill = first - gen.started
         decode = now - first
         count = len(gen.ids)
+        reused = prefilled = 0
+        if not gen.cancelled:
+            metrics = gen.handle.get_perf_metrics()
+            gen.prompt_tokens = metrics.get_num_input_tokens() or gen.prompt_tokens
+            reused = min(metrics.get_num_prefix_cache_hit_tokens(), gen.prompt_tokens)
+            prefilled = gen.prompt_tokens - reused
         self.send(
             request_id=rid,
             done=True,
             cancelled=gen.cancelled,
             finish_reason="stop" if gen.cancelled else gen.reason,
             prompt_tokens=gen.prompt_tokens,
+            reused_prompt_tokens=reused,
+            prefilled_prompt_tokens=prefilled,
             completion_tokens=count,
             generated_token_ids=gen.ids,
             total_ms=(now - gen.started) * 1000,
-            prefill_ms=(first - gen.started) * 1000,
+            prefill_ms=prefill * 1000,
+            prefill_tok_s=prefilled / prefill if prefill else 0,
             decode_ms=decode * 1000,
             decode_tok_s=max(0, count - 1) / decode if decode else 0,
         )
@@ -256,8 +287,10 @@ class Worker:
                     continue
                 chunk = []
                 for token in result.generated_ids:
-                    gen.ids.append(token)
+                    # As in the native worker, the terminal EOS is not part
+                    # of the assistant span that Muse replays on the next turn.
                     if gen.ignore_eos or token not in EOS:
+                        gen.ids.append(token)
                         chunk.append(gen.decoder.step(self.tokenizer, token) or "")
                 if result.finish_reason.name == "LENGTH":
                     gen.reason = "length"
@@ -266,17 +299,20 @@ class Worker:
                     self.send(request_id=rid, token="".join(chunk))
         status = handle.get_status().name
         if status != "RUNNING":
-            if status in ("IGNORED", "FAILED"):
+            if status == "IGNORED":
+                # GenAI marks a request ignored when the scheduler runs out of KV blocks.
+                self.send(
+                    request_id=rid,
+                    error="OpenVINO KV cache exhausted. Shorten the prompt or reduce concurrency.",
+                    code="device_memory_exhausted",
+                )
+            elif status == "FAILED":
                 self.send(
                     request_id=rid,
                     error=f"OpenVINO request {status.lower()}",
                     code="generation_failed",
                 )
             else:
-                if not gen.cancelled:
-                    gen.prompt_tokens = (
-                        handle.get_perf_metrics().get_num_input_tokens() or gen.prompt_tokens
-                    )
                 self.finish(rid, gen)
             del self.active[rid]
 
@@ -285,7 +321,7 @@ class Worker:
             ready=True,
             multiplexed=True,
             supports_image=True,
-            supports_video=False,
+            supports_video=self.video_processor is not None,
             supports_ignore_eos=True,
             default_stop_strings=["<|end_of_text|>", "<|eot|>"],
             max_named_sessions=self.args.concurrency,
@@ -313,13 +349,28 @@ class Worker:
 def scheduler_config(genai, args):
     scheduler = genai.SchedulerConfig()
     scheduler.max_num_seqs = args.concurrency
-    scheduler.cache_size = 3
+    # GenAI shares the cache across clients and splits it between target
+    # and draft. With 3 GB, a single 128K DFlash2 request exhausts its share.
+    scheduler.cache_size = 5 if args.context * args.concurrency > 65536 else 3
     scheduler.enable_prefix_caching = args.prefix_cache
-    if args.draft is None:
-        # With GenAI 2026.5.1's 256-token batches, an image arriving after
-        # three text prompts can generate only token 0 on the target-only path.
-        scheduler.max_num_batched_tokens = 2048
+    # If generation ends on the first token, DFlash can reuse only chunks
+    # processed before the final prefill step. Keep GenAI's smaller budget
+    # for cached drafting at short contexts. Larger batches speed up long inputs.
+    short_draft = args.width and args.prefix_cache and args.context <= 8192
+    scheduler.max_num_batched_tokens = 256 if short_draft else 2048
     return scheduler
+
+
+def pipeline_properties(genai, draft, config):
+    properties = {}
+    # With the export's activation scale, GenAI 2026.5.1 on GPU can emit
+    # only token 0 for cached images and images split across prefill steps.
+    positions = config["text_config"]["max_position_embeddings"]
+    if RELEASE_BY_CONTEXT[positions] == "glimmer_1_5":
+        properties["ACTIVATIONS_SCALE_FACTOR"] = 32.0
+    if draft:
+        properties["draft_model"] = genai.draft_model(draft, "GPU")
+    return properties
 
 
 def main():
@@ -348,13 +399,11 @@ def main():
     )
     scheduler = scheduler_config(genai, args)
     with tempfile.TemporaryDirectory(prefix="muse-openvino-") as directory:
-        stage_ir(Path(directory), args.target, args.draft, args.width)
-        properties = {}
-        if args.draft:
-            properties["draft_model"] = genai.draft_model(args.draft, "GPU")
+        config = stage_ir(Path(directory), args.target, args.draft, args.width)
+        properties = pipeline_properties(genai, args.draft, config)
         pipeline = genai.ContinuousBatchingPipeline(directory, scheduler, "GPU", properties)
         tokenizer = Tokenizer.from_file(str(args.target / "tokenizer.json"))
-        Worker(pipeline, tokenizer, args, output).run()
+        Worker(pipeline, tokenizer, args, output, config).run()
 
 
 if __name__ == "__main__":

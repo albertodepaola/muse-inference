@@ -8,6 +8,10 @@ from pathlib import Path
 
 from .resources import OPENVINO_MODEL
 
+# OpenVINO's published 1.0 IR has 128K positions. Earlier local exports
+# may use a 64K window. The two releases share the same model_type.
+RELEASE_BY_CONTEXT = {65536: "glimmer_1_0", 131072: "glimmer_1_0", 1048576: "glimmer_1_5"}
+
 
 def language_model(source: Path, output: Path, config: dict, root: Path) -> None:
     """Supply residual locators only for old exports lacking this metadata."""
@@ -39,7 +43,7 @@ def language_model(source: Path, output: Path, config: dict, root: Path) -> None
     tree.write(output, encoding="utf-8", xml_declaration=True)
 
 
-def stage_ir(directory: Path, target: Path, draft: Path | None, width: int) -> None:
+def stage_ir(directory: Path, target: Path, draft: Path | None, width: int) -> dict:
     """Keep the weights in place and override generation settings only for this worker."""
     root = target.absolute()
     config = json.loads((target / "config.json").read_text())
@@ -68,3 +72,4 @@ def stage_ir(directory: Path, target: Path, draft: Path | None, width: int) -> N
         if file.is_file() and file.suffix in {".json", ".xml", ".bin", ".jinja", ".model"}:
             (directory / file.name).symlink_to(root / file.name)
     (directory / "generation_config.json").write_text(json.dumps(generation, indent=2) + "\n")
+    return config

@@ -162,7 +162,7 @@ def check_wheel(wheel: Path) -> None:
         if openvino and any(name.startswith(f"{package}/_native/") for name in archive.namelist()):
             raise ValueError("The OpenVINO wheel must not contain a native payload")
         payload = (
-            ("_openvino.py", "_openvino_ir.py", "_openvino_worker.py")
+            ("_openvino.py", "_openvino_ir.py", "_openvino_media.py", "_openvino_worker.py")
             if openvino else ("_native/muse_glimmer_batching_worker", "_native/THIRD_PARTY_NOTICES")
         )
         for name in (
