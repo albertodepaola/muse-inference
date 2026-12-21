@@ -4,6 +4,8 @@ Serve a local Glimmer 1.0 or 1.5 OpenVINO export through the Muse API. Both rele
 
 See [context and concurrency](#context-and-concurrency-with-genai) for the tested 128K single-client and 32K four-client settings.
 
+Glimmer 1.5 also has an [experimental 1M text mode](#experimental-text-mode-for-glimmer-15-at-long-context) for one request at a time.
+
 ## Install from source
 
 Use Linux x86-64, Git, Python 3.11 or newer and the Intel GPU compute runtime. The serving configuration was tested on an Intel Arc Pro B70 with 32 GB of VRAM, Python 3.14 and OpenVINO 2026.5.1. Your user needs access to the GPU render device.
@@ -33,7 +35,7 @@ muse-inference serve --model /models/target --context 8192 --concurrency 4 \
 
 The assistant is optional. Passing its directory enables drafting. `--no-dflash` disables it. The draft width defaults to three proposals per step. Zero selects the export's block size minus one. Set the width at startup for all clients.
 
-For a shared TOML file, put the model path at the top level and use `[backends.openvino]` for the IR settings. Run `muse-inference serve --config glimmer.toml`. This example shows all six supported settings in that table.
+For a shared TOML file, put the model path at the top level and use `[backends.openvino]` for the IR settings. Run `muse-inference serve --config glimmer.toml`. This example uses GenAI continuous batching.
 
 ```toml
 model = "/models/target"
@@ -97,7 +99,7 @@ The assistant needs a `token_type_ids` input. DFlash2 also requires the exported
 
 ## How it works
 
-Muse retains its existing API server, chat templates, tool parsing and session history. It starts a Python worker using the same multiplexed request protocol as the compiled workers. The child runs one GenAI `ContinuousBatchingPipeline` on `GPU`, including the optional draft model. No separate model server is required.
+Muse retains its existing API server, chat templates, tool parsing and session history. It starts a Python worker using the same multiplexed request protocol as the compiled workers. By default the child runs one GenAI `ContinuousBatchingPipeline` on `GPU`, including the optional draft model. No separate model server is required.
 
 ### Context and concurrency with GenAI
 
@@ -127,3 +129,28 @@ When drafting with prefix caching in windows up to 8,192 tokens, the scheduler u
 For Glimmer 1.5, the worker sets the GPU property `ACTIVATIONS_SCALE_FACTOR` to 32. With the export defaults, GenAI 2026.5.1 could emit only token zero for repeated images or for an image split between prefill steps. This is a runtime setting. The exported weights and configuration stay unchanged.
 
 Prefix caching is enabled by default. Set `--prefix-cache-entries 0` to disable it. Any positive value enables caching for the pipeline. GenAI controls block eviction and cannot enforce an exact entry count. Native KV formats and CPU offload are unsupported.
+
+## Experimental text mode for Glimmer 1.5 at long context
+
+This opt-in path demonstrates the two memory changes described under [GenAI context limits](#context-and-concurrency-with-genai). It uses OpenVINO Runtime directly while GenAI lacks these capabilities in the pinned release. No custom OpenVINO build or new model conversion is required. Use a Glimmer 1.5 INT4 target and the pinned OpenVINO 2026.5.1 dependencies. The following command reserves a total window of 1,048,576 positions for one request, including the chat template and generated tokens.
+
+```sh
+muse-inference serve --model /models/target --openvino-windowed --context 1048576
+```
+
+For TOML, set `windowed = true` in `[backends.openvino]`. The mode selects one slot and disables prefix caching. Omit assistant paths. Explicitly requesting an assistant, multiple slots or a positive prefix cache size fails at startup. Only text is supported. For images, video, concurrent requests, DFlash or prefix reuse, use the default GenAI mode.
+
+Muse still renders the chat, handles sessions and exposes the usual API. The worker calls OpenVINO Runtime directly for this mode. It embeds at most 2,048 positions at a time. The 39 sliding layers reuse groups of 16 pages once all queries in the next chunk have moved beyond them. Each page holds 16 tokens. Evicting 256 tokens at a time keeps the attention reductions aligned with the full-history calculation. The 13 global layers retain the entire prefix, with absolute position IDs throughout. The worker checks the graph, window sizes and U4 cache layout at startup because the paged-attention conversion is internal to the pinned runtime. The export stays unchanged.
+
+At a context of 1,048,576, this layout requires 4.22 GiB of U4 cache on top of the weights and execution buffers. Allocate enough headroom for model loading, tokenization and the HTTP service. Set a smaller context if the GPU cannot allocate the full cache. A one-million-token input can take hours to prefill on a single GPU because the global layers read a growing history. Set the client and any proxy timeouts accordingly. For progress on stderr, set `OPENVINO_LOG_LEVEL=2`. The worker checks for cancellation between forwards.
+
+The worker uses greedy decoding at temperature zero. For sampling it applies temperature, top-k and top-p to the final row with a NumPy generator. Identical seeds across different runtimes can produce different sequences. Each new request reprocesses its entire transcript, including later turns of the same session.
+
+### Moving long prompts into GenAI
+
+The goal is to serve these requests through the same continuous batching pipeline as shorter prompts. The two changes are independent.
+
+- **Prompt embeddings.** Schedule text embeddings per chunk, including the first request with an empty prefix cache. Reuse cached prefixes when possible. [GenAI #5208](https://github.com/openvinotoolkit/openvino.genai/issues/5208) covers related work on text-only inputs through a vision-language pipeline. Glimmer also needs bounded memory during a cold prefill.
+- **KV storage.** [GenAI #4734](https://github.com/openvinotoolkit/openvino.genai/issues/4734) tracks bounded storage for sliding attention. Global layers must keep the full prefix. A cached prefix can be reused only when its required local pages are still available. Draft verification must preserve pages needed if proposed tokens are rejected.
+
+Before replacing this mode, verify the full window through GenAI with the same export, including retrieval, a one-token overflow and recovery. Check memory use and rerun the ordinary multi-client, prefix-reuse, drafting and media tests. The 1M result here covers single-client text only.

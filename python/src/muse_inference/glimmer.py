@@ -45,7 +45,9 @@ def supports_images(model: Path) -> bool:
 def accepts_images(model: Path, settings: Settings) -> bool:
     """Whether this export includes a vision program or has a configured vision package."""
     if model.name == OPENVINO_MODEL:
-        return (model.parent / "openvino_vision_embeddings_model.xml").is_file()
+        return not settings.openvino_windowed and (
+            model.parent / "openvino_vision_embeddings_model.xml"
+        ).is_file()
     return supports_images(model) or (model.suffix == ".ptn" and bool(settings.native_vision_ptn))
 
 

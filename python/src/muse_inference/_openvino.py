@@ -63,6 +63,16 @@ def settings_for_export(model: Path, values: dict) -> Settings:
     settings = load_settings(values, model_defaults=defaults)
     if settings.context > limit:
         raise ValueError(f"Context exceeds the OpenVINO export's limit of {limit} tokens")
+    if settings.openvino_windowed:
+        if release != "glimmer_1_5":
+            raise ValueError("Windowed prefill requires Glimmer 1.5")
+        if settings.dflash or settings.dflash_draft:
+            raise ValueError("Windowed prefill requires a target without an assistant")
+        if ("concurrency" in values and settings.concurrency != 1) or (
+            "prefix_cache_entries" in values and settings.prefix_cache_entries
+        ):
+            raise ValueError("Windowed prefill requires --concurrency 1 and --prefix-cache-entries 0")
+        return settings.model_copy(update={"concurrency": 1, "prefix_cache_entries": 0})
     if not settings.dflash:
         return settings.model_copy(update={"dflash_draft": None})
     directory = (
@@ -105,6 +115,8 @@ def worker_command(model: Path, settings: Settings) -> list[str]:
         "--concurrency",
         str(settings.concurrency),
     ]
+    if settings.openvino_windowed:
+        command.append("--windowed")
     if settings.prefix_cache_entries:
         command.append("--prefix-cache")
     if settings.dflash and settings.dflash_draft:
