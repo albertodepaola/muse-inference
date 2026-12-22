@@ -448,7 +448,7 @@ def test_pull_forces_selected_export_only_when_requested(hub, catalog, force, en
     ]
 
 
-@pytest.mark.parametrize(("backend", "chosen"), [(None, "a.pte"), ("rocm", "a.ptn")])
+@pytest.mark.parametrize(("backend", "chosen"), [(None, "a.pte"), ("rocm", "a.ptn"), ("intel", "a.ptn")])
 def test_an_export_directory_with_both_formats_gives_each_build_its_own(monkeypatch, backend, chosen):
     from muse_inference import resources
 

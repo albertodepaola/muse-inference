@@ -16,10 +16,10 @@ def no_installed_backend():
     """Test as in a source checkout, whatever wheel is installed: the ROCm CI job installs the +rocm wheel,
     whose provenance would otherwise switch every test to its .ptn-only behaviour. Session-wide, so module
     fixtures see it too; a test that sets a backend itself overrides it."""
-    from muse_inference import download, glimmer
+    from muse_inference import cli, download, glimmer
 
     with pytest.MonkeyPatch.context() as patch:
-        for module in (download, glimmer):
+        for module in (cli, download, glimmer):
             if hasattr(module, "installed_backend"):
                 patch.setattr(module, "installed_backend", lambda: None)
         yield

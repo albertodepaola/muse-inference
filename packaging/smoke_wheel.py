@@ -37,7 +37,7 @@ MODEL_SUFFIXES, DFLASH_DRAFTS = _catalog_rules()
 def check_model(model: Path, model_format: str) -> Path:
     """Validate on the runner before building; keep HF snapshot symlinks intact.
 
-    model_format is the export the wheel being built serves: .ptn for ROCm, .pte for CUDA and Metal.
+    model_format is the export the wheel being built serves: .ptn for ROCm and Intel Vulkan, .pte for CUDA and Metal.
     """
     if model_format not in MODEL_SUFFIXES:
         raise ValueError(f"Unknown model format {model_format!r}; expected one of {', '.join(MODEL_SUFFIXES)}")
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output", type=Path, default=Path("reports/live"))
     parser.add_argument("--model", required=True, type=Path, help="absolute path to a local .pte, .ptn or export directory")
     parser.add_argument("--format", required=True, choices=[suffix.removeprefix(".") for suffix in MODEL_SUFFIXES],
-                        help="the export the wheel serves: ptn for ROCm, pte for CUDA and Metal")
+                        help="the export the wheel serves: ptn for ROCm and Intel Vulkan, pte for CUDA and Metal")
     parser.add_argument("--check-model-only", action="store_true", help="validate the local export before building the wheel")
     parser.add_argument("--native-device", choices=["auto", "gpu", "cpu"],
                         help="device for a .ptn; gpu fails the smoke when the GPU backend does not load")

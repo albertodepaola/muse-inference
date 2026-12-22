@@ -436,7 +436,7 @@ def test_the_wheel_check_requires_the_rocm_modules_and_notices(rocm_wheel):
     ('{"schema": 1, "devices": [{"type": "gpu"}]}', "reports no CPU device"),
     (None, "reports no CPU device"),
 ])
-def test_the_installed_rocm_worker_reports_a_cpu_without_rocm(tmp_path, monkeypatch, report, error):
+def test_the_installed_native_worker_reports_a_cpu_without_gpu_runtime(tmp_path, monkeypatch, report, error):
     from muse_inference import resources
     from muse_inference import runtime as installed
 
@@ -447,9 +447,9 @@ def test_the_installed_rocm_worker_reports_a_cpu_without_rocm(tmp_path, monkeypa
     worker.chmod(0o755)
     monkeypatch.setattr(installed, "native_dir", lambda: tmp_path)
     monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/rocm/lib")
-    for backend in ("cuda", "rocm"):
+    for backend in ("cuda", "rocm", "intel"):
         monkeypatch.setattr(resources, "installed_backend", lambda: backend)
-        if error and backend == "rocm":
+        if error and backend in {"rocm", "intel"}:
             with pytest.raises(AssertionError, match=error):
                 exec(check, {"workers": {worker.name}})
         else:

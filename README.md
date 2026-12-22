@@ -2,7 +2,7 @@
 
 Run Meta's Muse models, including [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch), on your own machine. Local inference needs no API key.
 
-You need macOS 26.2 or newer on Apple silicon, or Linux with an NVIDIA GPU or an AMD GPU supported by ROCm 10.0. Python 3.11+.
+You need macOS 26.2 or newer on Apple silicon, or Linux with NVIDIA CUDA, AMD ROCm 10.0 or [Intel Vulkan](docs/intel.md) (experimental source build). Python 3.11+.
 
 ## Quickstart
 
@@ -34,6 +34,8 @@ uv pip install --no-index --no-deps ./rocm_sdk_core-*.whl ./rocm_sdk_libraries-*
 See the [ROCm guide](docs/rocm.md#prerequisites) to find the right device package for your GPU.
 
 </details>
+
+**Intel GPU on Linux** — Follow the [Intel build and launch guide](docs/intel.md) to run Glimmer 1.0 or 1.5 with the `+intel` wheel.
 
 **Mac or NVIDIA CUDA:** Install from PyPI in the active environment:
 
@@ -96,7 +98,7 @@ Set `helion_kernels = false` under `[backends.cuda]` or pass `serve --no-helion-
 <details>
 <summary>Serve images with a .ptn model</summary>
 
-On ROCm, `pull glimmer` downloads and selects the matching vision package automatically. For a local copy of the Glimmer 1.5 export, pass its vision file explicitly.
+On ROCm and Intel Vulkan, `pull glimmer` downloads and selects the matching vision package automatically. For a local copy of the Glimmer 1.5 export, pass its vision file explicitly.
 
 ```sh
 muse-inference serve --model native-int4/model.ptn \
@@ -110,7 +112,7 @@ The launcher refuses a vision package whose recorded source differs from the mod
 <details>
 <summary>Install from source</summary>
 
-CUDA builds on Linux require Git, Make, the CUDA 13.2 toolkit, and a C++ toolchain with a GCC 12+ runtime. For a ROCm build, see [Building from source](docs/rocm.md#building-from-source).
+CUDA builds on Linux require Git, Make, the CUDA 13.2 toolkit, and a C++ toolchain with a GCC 12+ runtime. For a ROCm build, see [Building from source](docs/rocm.md#building-from-source). Intel builds need the [Vulkan toolchain](docs/intel.md#building-from-source).
 On macOS, set up Xcode with the Metal toolchain:
 
 ```sh

@@ -126,11 +126,14 @@ readme = readme.replace("](docs/", f"]({repository}/blob/v{version}/docs/")
 
 class EggInfo(egg_info):
     def finalize_options(self):
-        # The ROCm wheel ships on GitHub Releases only, under its own local version. Like the
+        # Native Linux wheels have distinct local versions. Like the
         # build, only Linux reads the backend variable, and the build's environment decides
         # over the tag an sdist saves in its setup.cfg. Source archives stay unlabelled.
-        rocm = platform.system() == "Linux" and os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm"
-        if rocm and "sdist" not in self.distribution.commands:
+        backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND")
+        local = platform.system() == "Linux" and "sdist" not in self.distribution.commands
+        if local and backend == "intel":
+            self.tag_build = "+intel"
+        elif local and backend == "rocm":
             self.tag_build = "+" + runpy.run_path(str(root / "packaging/rocm.py"))["LOCAL_VERSION"]
         else:
             self.tag_build = ""

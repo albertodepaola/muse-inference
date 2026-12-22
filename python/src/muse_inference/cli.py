@@ -10,8 +10,9 @@ from pathlib import Path
 
 from . import __version__
 from .config import Settings, config_overrides, load_defaults, load_settings
-from .resources import resource_path
+from .resources import installed_backend, resource_path
 
+INTEL_DFLASH_DRAFTS = 3
 CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 #: Settings a running server does not advertise: script mode reuses one only when none is set.
 UNADVERTISED_SETTINGS = frozenset({
@@ -60,7 +61,7 @@ Run muse-inference pull --help or muse-inference serve --help for options.""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Select the model for the next serve. Complete downloads are reused offline.\n"
         "Glimmer 1.5 uses NVFP4 on SM120 and INT4 on SM80 through SM119. On SM121 or newer,\n"
-        "pass --variant cuda-int4-text. ROCm uses native INT4 with vision and DFlash2.\n"
+        "pass --variant cuda-int4-text. ROCm and Intel Vulkan use native INT4 with vision and DFlash2.\n"
         "A running server keeps its current model until restarted.",
         epilog="""Examples:
   muse-inference pull --list
@@ -158,7 +159,11 @@ by the client on each request.""",
         help=f"Speculative decoding; requires a matching model (default: selected model's mode, otherwise {dflash_mode} "
         "for a .pte; a .ptn uses it when a draft is set or found next to the model)",
     )
-    command.add_argument("--dflash-n-draft", type=int, help=f"Draft tokens per step; 0 uses the model's maximum (default: {default_value('dflash_n_draft')})")
+    command.add_argument(
+        "--dflash-n-draft", type=int,
+        help=f"Draft tokens per step. Zero uses the model's maximum. Intel GPU .ptn models default to "
+        f"{INTEL_DFLASH_DRAFTS}, otherwise the selected profile or {default_value('dflash_n_draft')}.",
+    )
     command.add_argument(
         "--kv-storage",
         choices=["fp32", "q4_gs32_zpf16", "q4_1"],
@@ -337,7 +342,13 @@ def main(argv: list[str] | None = None) -> int:
                 "or serve --helion-kernels / --no-helion-kernels."
             )
         if model.suffix == ".ptn":
-            settings = settings.model_copy(update={"dflash": ptn_dflash(model, settings, values, args, pulled)})
+            native = {"dflash": ptn_dflash(model, settings, values, args, pulled)}
+            # Up to four owners fit a 16-row verification with three drafts each.
+            # Preserve an explicit zero, which requests the full exported block.
+            if (native["dflash"] and "dflash_n_draft" not in values and settings.native_device != "cpu"
+                    and installed_backend() == "intel"):
+                native["dflash_n_draft"] = INTEL_DFLASH_DRAFTS
+            settings = settings.model_copy(update=native)
         elif settings.dflash_draft and not args.dflash_draft:
             # The [backends.native] table is for .ptn models; a .pte carries its own DFlash program.
             settings = settings.model_copy(update={"dflash_draft": None})

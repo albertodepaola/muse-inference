@@ -29,6 +29,9 @@ ROCM_RUNTIME_LIBRARIES = {
 }
 ROCM_SONAMES = {"6": "6", "7": "7", "10": "7"}
 CXX_RUNTIME_LIBRARIES = {"libstdc++.so.6", "libgcc_s.so.1"}
+# Source-built Intel wheels use the distribution's shared libzip and Vulkan loader.
+INTEL_SYSTEM_LIBRARIES = frozenset({"libvulkan.so.1", "libzip.so.5", "libz.so.1"}) | CXX_RUNTIME_LIBRARIES
+VULKAN_MODULE = "libggml-vulkan.so"
 CXX_RUNTIME_VERSION = "GLIBCXX_3.4.30"
 
 
@@ -103,6 +106,25 @@ def dependencies(
 
 # The CPU variant ggml falls back to on any x86-64 CPU, which must keep to the baseline.
 BASELINE_CPU_VARIANT = "libggml-cpu-x64.so"
+
+
+def ggml_backend_dir(build: Path) -> Path:
+    """Find the loadable modules produced by ExecuTorch's ggml build."""
+    backends = None
+    for line in (build / "CMakeCache.txt").read_text().splitlines():
+        if line.startswith("NATIVE_GGML_BACKEND_DIR:"):
+            backends = Path(line.split("=", 1)[1])
+    if backends is None or not backends.is_dir():
+        raise RuntimeError("The ExecuTorch build did not collect its ggml backend modules")
+    return backends
+
+
+def intel_modules(directory: Path) -> list[Path]:
+    modules = [directory / VULKAN_MODULE, *sorted(directory.glob("libggml-cpu-*.so"))]
+    for name in (BASELINE_CPU_VARIANT, VULKAN_MODULE):
+        if not (directory / name).is_file():
+            raise ValueError(f"Intel build missing ggml module: {name}")
+    return modules
 
 
 def cpu_variant(binary: Path) -> bool:

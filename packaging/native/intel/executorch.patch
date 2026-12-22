@@ -1,0 +1,2917 @@
+diff --git a/backends/native/llm/batching/native_executor.cpp b/backends/native/llm/batching/native_executor.cpp
+index c2aad35..7cf9e92 100644
+--- a/backends/native/llm/batching/native_executor.cpp
++++ b/backends/native/llm/batching/native_executor.cpp
+@@ -27,6 +27,7 @@
+ #include <executorch/backends/native/runtime/OffGraphCache.h>
+ #include <executorch/backends/native/runtime/Program.h>
+ #include <executorch/backends/native/runtime/deserialize/Package.h>
++#include <executorch/extension/llm/batching/shared_prefill.h>
+ #include <executorch/extension/llm/batching/util/session_table.h>
+ #include <executorch/extension/llm/cache/cache_registry.h>
+ #include <executorch/extension/llm/runner/constants.h>
+@@ -56,6 +57,7 @@ struct NativeExecutor::State {
+   std::shared_ptr<cache::Cache> cache;
+   std::unique_ptr<cache::InstallGuard> guard;
+   cache::BatchControl* control = nullptr;
++  cache::SharedBatchControl* shared_control = nullptr;
+   std::unique_ptr<batching::util::SessionTable> sessions;
+   // Declared after the host and cache, so they outlive it.
+   std::unique_ptr<EngineContext> context;
+@@ -86,6 +88,12 @@ struct NativeExecutor::State {
+   // Decode logits, sampled in place. Grown, never shrunk: resizing a fresh
+   // vector each step cleared megabytes the engine then overwrote.
+   std::vector<float> decode_logits;
++  bool device_argmax = false;
++
++  // A missing sampling policy must still be diagnosed by sample().
++  bool can_reduce(batching::SessionId sid) const {
++    return device_argmax && sessions->greedy(sid) && sessions->seed(sid);
++  }
+
+   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
+   bool prepare_text_decoder(const Annotations& annotations);
+@@ -97,7 +105,9 @@ struct NativeExecutor::State {
+       int off,
+       int n,
+       const std::vector<int64_t>& selector,
+-      NativeTapRows* taps);
++      NativeTapRows* taps,
++      std::vector<int32_t>* greedy_tokens = nullptr,
++      int common = 0);
+ };
+
+ NativeExecutor::NativeExecutor(std::unique_ptr<State> state)
+@@ -123,6 +133,7 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
+     state->method = config.method;
+     state->tap_names = std::move(config.tap_names);
+     state->taps_on_host = config.taps_on_host;
++    state->device_argmax = config.device_argmax;
+     state->prepared_prefill = std::move(config.prepared_prefill);
+     if (state->prepared_prefill &&
+         (!state->prepared_prefill->accepts ||
+@@ -228,6 +239,11 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
+         .kv_dtype = static_cast<int>(kv_dtype),
+         .layer_storage = std::move(config.layer_storage),
+         .kv_quant_impl = config.kv_quant_impl};
++    if (config.window_rewind) {
++      cache_config.max_seqs = config.max_sessions;
++      cache_config.max_write = state->max_step_tokens;
++      cache_config.window_rewind = config.window_rewind;
++    }
+     if (const auto initial = config.offgraph_initial_capacity) {
+       state->offgraph_initial_capacity =
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+@@ -249,6 +265,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
+     }
+     state->cache = built.get();
+     state->control = state->cache->as<cache::BatchControl>();
++    if (config.share_batch_prefix) {
++      state->shared_control = state->cache->as<cache::SharedBatchControl>();
++    }
+     if (state->control == nullptr) {
+       return Error::InvalidType;
+     }
+@@ -861,7 +880,9 @@ bool NativeExecutor::State::forward(
+     int off,
+     int n,
+     const std::vector<int64_t>& selector,
+-    NativeTapRows* taps) {
++    NativeTapRows* taps,
++    std::vector<int32_t>* greedy_tokens,
++    int common) {
+   if (input_slots.tokens) {
+     exec.resize_input(*input_slots.tokens, {1, n});
+     exec.set_input(
+@@ -883,12 +904,18 @@ bool NativeExecutor::State::forward(
+     }
+     column += tap_widths[i];
+   }
+-  if (!control->declare_step(std::vector<int32_t>(
+-          step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
++  const std::vector<int32_t> ids(
++      step.seq_ids.begin() + off, step.seq_ids.begin() + off + n);
++  if (common ? !shared_control->declare_shared_step(ids, common)
++             : !control->declare_step(ids)) {
+     ET_LOG(Error, "NativeExecutor: the cache refused %d tokens", n);
+     return false;
+   }
+-  exec.execute();
++  if (!greedy_tokens || !exec.execute_argmax(*greedy_tokens)) {
++    exec.execute();
++  } else if (greedy_tokens->size() != selector.size()) {
++    throw std::runtime_error("NativeExecutor: incorrect greedy output size");
++  }
+   for (size_t i = 0; taps && i < tap_widths.size(); ++i) {
+     if (tap_output_rows(exec.output_sizes(i + 1), tap_widths[i]) != n) {
+       ET_LOG(
+@@ -958,7 +985,7 @@ bool NativeExecutor::run_impl(
+       }
+     }
+     batching::util::SessionPlan plan;
+-    const auto step = state_->sessions->check(batch, plan);
++    auto step = state_->sessions->check(batch, plan);
+     if (!step.ok()) {
+       return false;
+     }
+@@ -996,6 +1023,23 @@ bool NativeExecutor::run_impl(
+         "prepared row flags %zu for %zu packed rows",
+         prepared_rows.size(),
+         step->tokens.size());
++    // Keep the original tap map. Only the target's physical inputs shrink.
++    batching::SharedPrefill sharing;
++    if (state_->shared_control && !step->prepared && plan.rewinds.empty() &&
++        (!taps || taps->buffer())) {
++      sharing = batching::SharedPrefill::plan(
++          batch.inputs.size(),
++          state_->max_step_tokens,
++          [&](size_t i) -> const batching::Input& { return batch.inputs[i]; });
++      if (sharing.common) {
++        sharing.compact(step->tokens);
++        sharing.compact(step->positions);
++        sharing.compact(step->seq_ids);
++        for (size_t i = 1; i < step->logit_indices.size(); ++i) {
++          step->logit_indices[i] -= static_cast<int>(i) * sharing.common;
++        }
++      }
++    }
+     // A batch wider than the method runs as several forwards, in order, so a
+     // slice attends the cells its predecessors wrote.
+     const int total = static_cast<int>(step->tokens.size());
+@@ -1078,14 +1122,44 @@ bool NativeExecutor::run_impl(
+       const batching::util::SliceRows rows =
+           batching::util::select_rows(*step, off, n);
+       const auto k = static_cast<int64_t>(rows.selector.size());
++      std::vector<int32_t> ids;
++      const bool greedy = !rows.inputs.empty() &&
++          std::ranges::all_of(rows.inputs, [&](size_t input) {
++            return state_->can_reduce(batch.inputs[input].sid);
++          });
+       if (!state_->forward(
+-              executable, slots, *step, off, n, rows.selector, taps.get())) {
++              executable,
++              slots,
++              *step,
++              off,
++              n,
++              rows.selector,
++              taps.get(),
++              greedy ? &ids : nullptr,
++              sharing.common)) {
+         return false;
+       }
+       ran = true;
++      if (sharing.common && taps) {
++        auto& buffer = *state_->tap_buffer;
++        sharing.expand([&](int src, int count, int dst) {
++          state_->host->copy_rows(buffer, {src, count}, buffer, dst);
++        });
++      }
+       if (rows.inputs.empty()) {
+         continue;
+       }
++      if (!ids.empty()) {
++        for (size_t row = 0; row < rows.inputs.size(); ++row) {
++          if (ids[row] < 0 || ids[row] >= state_->vocab_size) {
++            return false;
++          }
++          const size_t input = rows.inputs[row];
++          out.outputs[input] = batching::Output{
++              batch.inputs[input].sid, {static_cast<batching::Token>(ids[row])}};
++        }
++        continue;
++      }
+       const auto elements = static_cast<size_t>(k * state_->vocab_size);
+       if (logits.size() < elements) {
+         logits.resize(elements);
+@@ -1173,9 +1247,8 @@ bool NativeExecutor::verify_impl(
+     auto taps = state_->make_taps(width);
+     std::vector<int64_t> selector(width);
+     std::iota(selector.begin(), selector.end(), int64_t{0});
+-    // Within the capacity a reused result brings, this does not allocate;
+-    // only elements past the current size are value-initialized.
+-    logits.resize(width * static_cast<size_t>(state_->vocab_size));
++    const bool greedy = std::ranges::all_of(
++        owners, [&](const auto& owner) { return state_->can_reduce(owner.sid); });
+     result.first_row.reserve(owners.size());
+     if (taps) {
+       result.lease.map.reserve(width);
+@@ -1223,9 +1296,16 @@ bool NativeExecutor::verify_impl(
+               0,
+               static_cast<int>(width),
+               selector,
+-              taps.get())) {
+-        state_->executable->get_output(
+-            0, logits.data(), logits.size(), ScalarType::Float);
++              taps.get(),
++              greedy ? &result.greedy_tokens : nullptr)) {
++        if (result.greedy_tokens.empty()) {
++          // Reuse the caller's storage only for host sampling.
++          logits.resize(width * static_cast<size_t>(state_->vocab_size));
++          state_->executable->get_output(
++              0, logits.data(), logits.size(), ScalarType::Float);
++        } else {
++          logits.clear();
++        }
+         if (state_->sessions->finish_verify(*step)) {
+           result.lease.taps = std::move(taps);
+           out = std::move(result);
+diff --git a/backends/native/llm/batching/native_executor.h b/backends/native/llm/batching/native_executor.h
+index 406233d..21cb4e5 100644
+--- a/backends/native/llm/batching/native_executor.h
++++ b/backends/native/llm/batching/native_executor.h
+@@ -153,6 +153,13 @@ struct NativeExecutorConfig {
+   // Compile the package's token_embedding for read_decoder_embeddings();
+   // needs a prepared prefill.
+   bool prepare_decoder_embeddings = false;
++  // A caller interested only in token IDs can opt out of receiving host
++  // logits for greedy batches. Sampling always retains the logits.
++  bool device_argmax = false;
++  // Bound sliding layers and permit at least this many positions of rollback.
++  std::optional<int> window_rewind;
++  // Compute matching fresh text prefixes just once within one batch.
++  bool share_batch_prefix = false;
+ };
+
+ class NativeExecutor final
+@@ -250,8 +257,8 @@ class NativeExecutor final
+   // config's taps_on_host.
+   bool taps_on_host() const;
+   // Where decode steps stage the rows they sample. Steps reuse the storage
+-  // and only grow it, so a step no wider than an earlier one allocates and
+-  // clears nothing.
++  // and only grow it. With device_argmax, greedy decoding may skip this
++  // staging area and leave it unchanged.
+   const float* decode_logits_data() const;
+   std::optional<std::string> annotated_weight(const std::string& name) const;
+   // The base package and method a draft imports constants from.
+diff --git a/backends/native/llm/dflash/DFlashDraft.cpp b/backends/native/llm/dflash/DFlashDraft.cpp
+index 00565c8..888b40c 100644
+--- a/backends/native/llm/dflash/DFlashDraft.cpp
++++ b/backends/native/llm/dflash/DFlashDraft.cpp
+@@ -8,6 +8,7 @@
+
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <numeric>
+@@ -37,6 +38,135 @@ constexpr const char* kMethod = "draft_forward";
+ constexpr int64_t kMaxBlockSize = 1024;
+ constexpr int64_t kMaxTopK = 256;
+
++// The Glimmer exports specialize the mask block at export time. Each owner
++// needs an anchor and at most proposal_limit mask rows. Shortening that block
++// changes draft predictions, so the target must still verify every proposal.
++std::unique_ptr<Method> specialize_block(
++    const Method& original,
++    const DFlashMetadata& metadata,
++    int64_t block) {
++  const int64_t full = metadata.block_size;
++  if (block < 2 || block >= full || full != 16 || metadata.max_context != 512 ||
++      std::getenv("MUSE_INTEL_DISABLE_DRAFT_SPECIALIZATION") != nullptr ||
++      original.graph.input_ids.size() != 5 || metadata.target_taps.size() != 5) {
++    return nullptr;
++  }
++  const auto& input = original.graph.value(original.graph.input_ids[0]);
++  if (input.name != "draft_tokens" || !input.is_tensor()) {
++    return nullptr;
++  }
++  const auto& tokens = input.tensor_meta();
++  if (tokens.ndim() != 2 || tokens.sizes[1] != full ||
++      tokens.lower_bounds != std::vector<int64_t>{1, full}) {
++    return nullptr;
++  }
++  const auto owners = tokens.sizes[0];
++  const bool selector = metadata.top_k == 16 && owners == 4;
++  if (!selector && !(metadata.top_k == 1 && owners == 16)) {
++    return nullptr;
++  }
++
++  auto method = std::make_unique<Method>(original);
++  Graph& graph = method->graph;
++  ValueId batch = kInvalid;
++  int products = 0;
++  int views = 0;
++  int slices = 0;
++  for (auto& node : graph.nodes) {
++    auto& args = node.inputs;
++    if (node.target == "torch.ops.aten.sym_size.int" && args.size() == 2 &&
++        args[0].arg.kind() == ArgKind::Tensor &&
++        args[0].arg.as_tensor().id == graph.input_ids[0] &&
++        args[1].arg.kind() == ArgKind::Int && args[1].arg.as_int().value == 0 &&
++        node.outputs.size() == 1) {
++      batch = node.outputs.front().value_id;
++    }
++    if (batch == kInvalid) {
++      continue;
++    }
++    if (node.target == "_operator.mul" && args.size() == 2 &&
++        args[0].arg.kind() == ArgKind::Int &&
++        args[0].arg.as_int().id == batch &&
++        args[1].arg.kind() == ArgKind::Int &&
++        args[1].arg.as_int().id == kInvalid &&
++        args[1].arg.as_int().value == full) {
++      args[1].arg = IntArg{block};
++      ++products;
++    }
++    // Only the second axis of [owners, block, ...] is a mask block. The
++    // selector width and the convolution group size can also equal 16.
++    if (node.target == "torch.ops.aten.view.default" && args.size() == 2 &&
++        args[1].arg.kind() == ArgKind::IntList) {
++      auto size = args[1].arg.as_int_list();
++      if (size.ids.size() >= 2 && size.values.size() >= 2 &&
++          size.ids[0] == batch && size.ids[1] == kInvalid &&
++          size.values[1] == full) {
++        size.values[1] = block;
++        args[1].arg = std::move(size);
++        ++views;
++      }
++    }
++    if (node.target == "torch.ops.aten.slice_copy.Tensor" && args.size() == 5 &&
++        args[0].arg.kind() == ArgKind::Tensor &&
++        args[1].arg.kind() == ArgKind::Int && args[1].arg.as_int().value == 1 &&
++        args[3].arg.kind() == ArgKind::Int &&
++        args[3].arg.as_int().id == kInvalid &&
++        args[3].arg.as_int().value == full) {
++      const auto& source = graph.value(args[0].arg.as_tensor().id);
++      if (source.producer_id == kInvalid ||
++          graph.node(source.producer_id).target !=
++              "torch.ops.aten.constant_pad_nd.default") {
++        return nullptr;
++      }
++      args[3].arg = IntArg{block};
++      ++slices;
++    }
++  }
++  // Fall back to the original method for a different export topology.
++  // Each layer has one common view. The selector export adds two views
++  // for each of its five projections and four padded convolution crops.
++  const int layers = static_cast<int>(metadata.target_taps.size());
++  if (products != 1 || views != layers * (selector ? 11 : 1) ||
++      slices != layers * (selector ? 4 : 0)) {
++    return nullptr;
++  }
++
++  for (auto& value : graph.values) {
++    if (!value.is_tensor() ||
++        (value.role != ValueRole::UserInput &&
++         value.role != ValueRole::Intermediate)) {
++      continue;
++    }
++    auto& meta = value.tensor_meta();
++    auto& lo = meta.lower_bounds;
++    auto& hi = meta.sizes;
++    if (lo.empty()) {
++      continue;
++    }
++    if (lo.size() != hi.size()) {
++      return nullptr;
++    }
++    if (lo.size() >= 2 && lo[0] == 1 && hi[0] == owners &&
++        lo[1] == hi[1] && (hi[1] == full || hi[1] == full + 1)) {
++      hi[1] -= full - block;
++      lo[1] = hi[1];
++    }
++    for (size_t i = 0; i < lo.size(); ++i) {
++      if (lo[i] == full && hi[i] == full * owners) {
++        lo[i] = block;
++        hi[i] = block * owners;
++      } else if (lo[i] == 1 + full &&
++                 hi[i] == metadata.max_context + full * owners) {
++        lo[i] = 1 + block;
++        hi[i] = metadata.max_context + block * owners;
++      } else if (lo[i] == 1 && hi[i] == full - 1) {
++        hi[i] = block - 1;
++      }
++    }
++  }
++  return method;
++}
++
+ void check_metadata(bool valid, const char* key, int64_t low, int64_t high) {
+   if (!valid) {
+     throw std::runtime_error(
+@@ -200,7 +330,10 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
+     bool half,
+     const ImportBase& base,
+     SharedConstantCandidates candidates,
+-    const EngineExecutionPolicy& policy) {
++    const EngineExecutionPolicy& policy,
++    int proposal_limit,
++    int max_sessions,
++    std::optional<int> window_rewind) {
+   auto state = std::make_unique<State>();
+   state->path = path;
+   Package loaded = Package::load(path);
+@@ -210,7 +343,7 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
+   bind_imports(loaded, *state->program, base);
+   state->package = std::make_shared<const Package>(std::move(loaded));
+   const Method& method = state->program->get_method(kMethod);
+-  const std::optional<cache::CacheGeometry> geometry =
++  std::optional<cache::CacheGeometry> geometry =
+       offgraph_cache_geometry(method, *state->package);
+   if (!geometry || !geometry->dflash_block_size) {
+     throw std::runtime_error(
+@@ -218,6 +351,12 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
+         "export_dflash.py");
+   }
+   DFlashMetadata metadata = read_dflash_metadata(*state->package);
++  const int64_t requested = static_cast<int64_t>(proposal_limit) + 1;
++  auto specialized = specialize_block(method, metadata, requested);
++  if (specialized) {
++    metadata.block_size = requested;
++    geometry->dflash_block_size = static_cast<int>(requested);
++  }
+   state->block = metadata.block_size;
+   state->top_k = metadata.top_k;
+   state->mask = metadata.mask_token;
+@@ -227,6 +366,14 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
+   cache::CacheConfig cfg;
+   cfg.capacity = capacity;
+   cfg.kv_dtype = static_cast<int>(half ? ScalarType::Half : ScalarType::Float);
++  if (window_rewind) {
++    // Context rows are shared across the batch. Each owner adds one
++    // temporary block, rewound immediately after the draft call.
++    cfg.max_write = static_cast<int>(std::min<int64_t>(
++        capacity, state->max_context + state->block * max_sessions));
++    cfg.max_seqs = max_sessions;
++    cfg.window_rewind = window_rewind;
++  }
+   auto built = cache::CacheFactory::global().build(
+       cache_backend_id, cache::kind::kBatchedCell, *geometry, cfg);
+   if (!built.ok()) {
+@@ -253,7 +400,9 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
+       EngineContextOptions{{cache::kCacheKeyOption, key}},
+       std::move(candidates),
+       policy);
+-  state->executable = state->context->compile(kMethod);
++  state->executable = specialized
++      ? state->context->prepare(std::move(specialized)).executable
++      : state->context->compile(kMethod);
+   if (state->executable->num_inputs() != 5 ||
+       state->executable->num_outputs() != 2) {
+     throw std::runtime_error(
+diff --git a/backends/native/llm/dflash/DFlashDraft.h b/backends/native/llm/dflash/DFlashDraft.h
+index 815ff5b..92aad11 100644
+--- a/backends/native/llm/dflash/DFlashDraft.h
++++ b/backends/native/llm/dflash/DFlashDraft.h
+@@ -110,7 +110,10 @@ class DFlashDraft {
+       bool half,
+       const ImportBase& base = {},
+       SharedConstantCandidates candidates = {},
+-      const EngineExecutionPolicy& policy = {});
++      const EngineExecutionPolicy& policy = {},
++      int proposal_limit = 0,
++      int max_sessions = 1,
++      std::optional<int> window_rewind = std::nullopt);
+
+   // The tap names and share candidates of the draft package at `path`, from
+   // its metadata: `blk.{i}.inp` for each target layer i and, with a `base`,
+diff --git a/backends/native/llm/dflash/NativeDFlashDrafter.cpp b/backends/native/llm/dflash/NativeDFlashDrafter.cpp
+index 539eb54..53ed052 100644
+--- a/backends/native/llm/dflash/NativeDFlashDrafter.cpp
++++ b/backends/native/llm/dflash/NativeDFlashDrafter.cpp
+@@ -336,7 +336,10 @@ std::unique_ptr<NativeDFlashDrafter> NativeDFlashDrafter::create(
+       config.half,
+       config.import_base,
+       std::move(config.shared_constants),
+-      config.execution_policy);
++      config.execution_policy,
++      config.proposal_limit,
++      config.max_sessions,
++      config.window_rewind);
+   state->width = state->draft->context_width();
+   state->max_context = state->draft->max_context();
+   state->block = state->draft->block_size();
+diff --git a/backends/native/llm/dflash/NativeDFlashDrafter.h b/backends/native/llm/dflash/NativeDFlashDrafter.h
+index e01fec4..95d4046 100644
+--- a/backends/native/llm/dflash/NativeDFlashDrafter.h
++++ b/backends/native/llm/dflash/NativeDFlashDrafter.h
+@@ -29,6 +29,9 @@ struct NativeDFlashDrafterConfig {
+   int max_session_tokens = 0;
+   // F16 draft cache cells; F32 otherwise.
+   bool half = false;
++  // Upper bound on proposals needed by this executor. Zero uses the export.
++  int proposal_limit = 0;
++  std::optional<int> window_rewind;
+   EngineExecutionPolicy execution_policy = {};
+   // The base the draft imports constants from: its target.
+   ImportBase import_base = {};
+diff --git a/backends/native/llm/dflash/NativeDFlashExecutor.cpp b/backends/native/llm/dflash/NativeDFlashExecutor.cpp
+index 308ddd9..eb5d3b1 100644
+--- a/backends/native/llm/dflash/NativeDFlashExecutor.cpp
++++ b/backends/native/llm/dflash/NativeDFlashExecutor.cpp
+@@ -320,6 +320,7 @@ struct NativeDFlashExecutor::State {
+     const int sessions = config.draft_sessions > 0 ? config.draft_sessions
+                                                    : config.target.max_sessions;
+     const std::string cache_backend_id = config.target.cache_backend_id;
++    const auto window_rewind = config.target.window_rewind;
+     auto created = NativeExecutor::create(std::move(config.target));
+     if (!created.ok()) {
+       throw std::runtime_error(
+@@ -363,6 +364,8 @@ struct NativeDFlashExecutor::State {
+            .max_sessions = sessions,
+            .max_session_tokens = base->max_session_tokens(),
+            .half = kv_dtype == ScalarType::Half,
++           .proposal_limit = config.speculative.n_draft,
++           .window_rewind = window_rewind,
+            .execution_policy = policy,
+            .import_base = base->import_base(),
+            .shared_constants = std::move(pairing.candidates),
+diff --git a/backends/native/runtime/engine/Engine.cpp b/backends/native/runtime/engine/Engine.cpp
+index d01bf50..84b238f 100644
+--- a/backends/native/runtime/engine/Engine.cpp
++++ b/backends/native/runtime/engine/Engine.cpp
+@@ -133,6 +133,13 @@ PreparedExecutable EngineContext::prepare(
+     const MethodRewrite& rewrite) {
+   auto method = std::make_unique<Method>(program_->get_method(method_name));
+   add_taps(*method, rewrite.taps);
++  return prepare(std::move(method));
++}
++
++PreparedExecutable EngineContext::prepare(std::unique_ptr<Method> method) {
++  if (!method) {
++    throw std::invalid_argument("cannot prepare a null method");
++  }
+   PreparedExecutable prepared{
+       .executable = compile_checked(*method),
+       .signature = signature_of(*method)};
+diff --git a/backends/native/runtime/engine/Engine.h b/backends/native/runtime/engine/Engine.h
+index 874b5cd..f9522e2 100644
+--- a/backends/native/runtime/engine/Engine.h
++++ b/backends/native/runtime/engine/Engine.h
+@@ -111,6 +111,14 @@ class EngineExecutable {
+   // get_output right after it needs no further synchronization.
+   virtual void execute() = 0;
+
++  // Optional alternative to execute() for greedy decoding. Store the
++  // first maximum index of each row of output 0 in tokens. Other outputs
++  // are unchanged. Returning false runs nothing and leaves execute()
++  // available. On success get_output(0) is unavailable for this execution.
++  virtual bool execute_argmax(std::vector<int32_t>& /*tokens*/) {
++    return false;
++  }
++
+   // Copy output i back into host `data`, converting to `dst_dtype` from the
+   // output's dtype when they differ. `data` may be null only when `numel` is
+   // zero. Only meaningful after an execute().
+@@ -274,6 +282,10 @@ class EngineContext {
+       const std::string& method_name,
+       const MethodRewrite& rewrite);
+
++  // Compile a specialized private method and retain its graph for the
++  // lifetime of the context, just as for a method with extra taps.
++  PreparedExecutable prepare(std::unique_ptr<Method> method);
++
+   // Lend the device storage of these immutable constants, which an executable
+   // of this context has loaded, to other contexts of the same host, as loaded:
+   // no copy, no conversion. Throws std::invalid_argument for a key that no
+diff --git a/backends/native/runtime/engine/ggml/GgmlCache.cpp b/backends/native/runtime/engine/ggml/GgmlCache.cpp
+index 58840a6..c844d78 100644
+--- a/backends/native/runtime/engine/ggml/GgmlCache.cpp
++++ b/backends/native/runtime/engine/ggml/GgmlCache.cpp
+@@ -11,7 +11,9 @@
+ #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
+
+ #include <algorithm>
++#include <chrono>
+ #include <cstdint>
++#include <cstdio>
+ #include <exception>
+ #include <limits>
+ #include <memory>
+@@ -142,12 +144,22 @@ GgmlKvPool::GgmlKvPool(
+     std::vector<LayerType> types,
+     int initial_rows,
+     int capacity,
+-    std::vector<int> ring_rows)
++    std::vector<int> ring_rows,
++    int window_capacity)
+     : geometry_(geometry),
+       ring_rows_(std::move(ring_rows)),
+       types_(std::move(types)),
+       initial_rows_(std::clamp(initial_rows, 1, capacity)),
+-      capacity_(capacity) {
++      capacity_(capacity),
++      window_capacity_(window_capacity) {
++  if (window_capacity_ && !geometry.dflash_block_size) {
++    // Xe prefill avoids the tail path when the key count is a multiple of
++    // 32. Only pad storage. CellCache never assigns these extra rows and
++    // the upload masks every key past the step's read length.
++    constexpr int64_t tile = 32;
++    const int64_t padded = (window_capacity_ + tile - 1) / tile * tile;
++    window_capacity_ = static_cast<int>(std::min<int64_t>(padded, capacity));
++  }
+   if (types_.size() != geometry_.layers.size()) {
+     throw std::invalid_argument("ggml cache: one storage type per layer");
+   }
+@@ -180,7 +192,11 @@ void GgmlKvPool::check_packed_conversions(
+       continue;
+     }
+     const cache::LayerGeometry& layer = geometry_.layers[i];
+-    const int64_t rows = ring_rows_[i] > 0 ? ring_rows_[i] : capacity_;
++    const int64_t rows = ring_rows_[i] > 0
++        ? ring_rows_[i]
++        : (window_capacity_ && geometry_.layers[i].policy.window
++               ? window_capacity_
++               : capacity_);
+     const int64_t elements =
+         rows * layer.n_kv_heads * static_cast<int64_t>(layer.head_dim);
+     if (elements > ggml_detail::kMaxQuantizedConversionElements) {
+@@ -211,7 +227,7 @@ bool has_batched_device_copy(ggml_backend_t backend) {
+     return false;
+   }
+   const std::string_view name = ggml_backend_reg_name(reg);
+-  return name == "CUDA" || name == "ROCm";
++  return name == "CUDA" || name == "ROCm" || name == "Vulkan";
+ }
+
+ void copy_device_rows(
+@@ -255,6 +271,9 @@ void copy_device_rows(
+     const auto& next = to_storage.layers[i];
+     for (const auto& [from, to] :
+          {std::pair{old.k, next.k}, std::pair{old.v, next.v}}) {
++      if (from == to) {
++        continue;
++      }
+       if (old.ring) {
+         sources.push_back(from);
+         destinations.push_back(to);
+@@ -267,7 +286,7 @@ void copy_device_rows(
+       }
+     }
+   }
+-  // CUDA and ROCm complete the batched copies before returning.
++  // All three backends complete the batched copies before returning.
+   ggml_backend_tensor_copy_n(
+       sources.data(), destinations.data(), sources.size());
+ }
+@@ -285,6 +304,9 @@ void copy_host_rows(
+     const auto& next = to_storage.layers[i];
+     for (const auto& [from, to] :
+          {std::pair{old.k, next.k}, std::pair{old.v, next.v}}) {
++      if (from == to) {
++        continue;
++      }
+       staging.resize(ggml_nbytes(from));
+       ggml_backend_tensor_get(from, staging.data(), 0, staging.size());
+       const size_t head_bytes = static_cast<size_t>(from->ne[1]) * from->nb[1];
+@@ -355,6 +377,7 @@ void GgmlKvPool::Binding::observe_pool(GgmlKvPool& pool) {
+ std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::describe(int rows) const {
+   auto next = std::make_shared<Storage>();
+   next->rows = rows;
++  next->window_rows = std::min(rows, window_capacity_);
+
+   ggml_init_params params{
+       .mem_size = ggml_tensor_overhead() * (2 * geometry_.layers.size() + 1),
+@@ -365,18 +388,44 @@ std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::describe(int rows) const {
+   if (!next->context) {
+     throw std::runtime_error("ggml cache: failed to create tensor context");
+   }
++  // Split only mixed caches when the window stops growing. Later global
++  // allocations can share those tensors without holding old global rows.
++  if (storage_ && storage_->fixed) {
++    next->fixed = storage_->fixed;
++  } else if (window_capacity_ > 0 && window_capacity_ < capacity_ &&
++             next->window_rows == window_capacity_) {
++    const auto sliding = std::count_if(
++        geometry_.layers.begin(), geometry_.layers.end(), [](const auto& l) {
++          return l.policy.window > 0;
++        });
++    if (sliding > 0 && static_cast<size_t>(sliding) < geometry_.layers.size()) {
++      next->fixed = std::make_shared<FixedWindow>();
++      next->fixed->context.reset(ggml_init(params));
++      if (!next->fixed->context) {
++        throw std::runtime_error("ggml cache: failed to create window context");
++      }
++    }
++  }
++  next->layers.reserve(geometry_.layers.size());
+   for (size_t i = 0; i < geometry_.layers.size(); ++i) {
+     const cache::LayerGeometry& layer = geometry_.layers[i];
++    const bool fixed = next->fixed && layer.policy.window > 0;
++    if (fixed && storage_ && storage_->fixed) {
++      next->layers.push_back(storage_->layers[i]);
++      continue;
++    }
+     Layer out{
+         .window = layer.policy.window,
+         .ring = ring_rows_[i] > 0,
+         .emulate = types_[i].emulate};
++    const int growing =
++        next->window_rows && out.window ? next->window_rows : next->rows;
+     for (ggml_tensor** t : {&out.k, &out.v}) {
+       *t = ggml_new_tensor_3d(
+-          next->context.get(),
++          fixed ? next->fixed->context.get() : next->context.get(),
+           types_[i].storage,
+           layer.head_dim,
+-          ring_rows_[i] > 0 ? ring_rows_[i] : next->rows,
++          ring_rows_[i] > 0 ? ring_rows_[i] : growing,
+           layer.n_kv_heads);
+       ggml_format_name(*t, "kv_cache.%s.%zu", t == &out.k ? "k" : "v", i);
+     }
+@@ -428,7 +477,11 @@ std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::fit_growth(
+   const auto bytes = [&](int n) {
+     const std::shared_ptr<Storage> storage =
+         n == next->rows ? next : describe(n);
+-    return allocation_bytes(storage->context.get(), buffer_type);
++    size_t bytes = allocation_bytes(storage->context.get(), buffer_type);
++    if (storage->fixed && !storage->fixed->buffer) {
++      bytes += allocation_bytes(storage->fixed->context.get(), buffer_type);
++    }
++    return bytes;
+   };
+   const std::optional<int> fitted =
+       fit_kv_growth_rows(rows, next->rows, kGrowthRowStep, room, bytes);
+@@ -455,7 +508,8 @@ std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::fit_growth(
+ void GgmlKvPool::reserve(
+     ggml_backend_t backend,
+     int rows,
+-    const GgmlKvGrowthLimit& limit) {
++    const GgmlKvGrowthLimit& limit,
++    bool print_memory) {
+   ggml_backend_buffer_type_t buffer_type =
+       ggml_backend_get_default_buffer_type(backend);
+   if (storage_ && buffer_type != buffer_type_) {
+@@ -489,17 +543,42 @@ void GgmlKvPool::reserve(
+         std::to_string(next->rows) + " rows");
+   }
+   ggml_backend_buffer_clear(next->buffer.get(), 0);
++  if (next->fixed && !next->fixed->buffer) {
++    next->fixed->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(
++        next->fixed->context.get(), buffer_type));
++    if (!next->fixed->buffer) {
++      throw ResourceExhausted(
++          "ggml cache: failed to allocate sliding K/V storage of " +
++          std::to_string(next->window_rows) + " rows");
++    }
++    ggml_backend_buffer_clear(next->fixed->buffer.get(), 0);
++  }
+
+   if (storage_) {
+     // Both allocations use this pool's immutable geometry.
+     ET_DCHECK_MSG(
+         next->layers.size() == storage_->layers.size(),
+         "KV growth cannot change the layer count");
+-    if (has_batched_device_copy(backend)) {
++    using Clock = std::chrono::steady_clock;
++    const auto copy_start = print_memory ? Clock::now() : Clock::time_point{};
++    const bool device_copy = has_batched_device_copy(backend);
++    if (device_copy) {
+       copy_device_rows(*storage_, *next);
+     } else {
+       copy_host_rows(*storage_, *next);
+     }
++    if (print_memory) {
++      const std::chrono::duration<double> elapsed =
++          Clock::now() - copy_start;
++      std::fprintf(
++          stderr,
++          "ggml growth: %s, rows %d to %d, bytes %zu, seconds %.6f\n",
++          device_copy ? "device" : "host",
++          storage_->rows,
++          next->rows,
++          ggml_backend_buffer_get_size(storage_->buffer.get()),
++          elapsed.count());
++    }
+     for (Binding* binding : bindings_) {
+       binding->invalidate_kv_storage();
+     }
+@@ -524,16 +603,30 @@ GgmlCellCache::GgmlCellCache(
+           layer_types(geometry, cfg),
+           cfg.initial_capacity,
+           cfg.capacity,
+-          std::vector<int>(geometry.layers.size(), 0)),
++          std::vector<int>(geometry.layers.size(), 0),
++          window_capacity()),
+       block_queries_(geometry.dflash_block_size.has_value()) {
++  if (window_capacity()) {
++    ET_LOG(
++        Info,
++        "ggml cache: bounded window, %d rows for sliding layers, %d logical "
++        "cells, %d owners, %d writes, %d rollback",
++        window_capacity(),
++        capacity(),
++        *max_seqs(),
++        *cfg.max_write,
++        *cfg.window_rewind);
++  }
+   if (block_queries_) {
+     mask_query_rows_only();
++  } else {
++    allow_causal_prefix();
++    allow_key_positions();
+   }
+ }
+
+ void* GgmlCellCache::face(cache::FaceId id) {
+-  return cache::expose<cache::BatchControl, cache::CellStepper, GgmlCellCache>(
+-      this, id);
++  return cache::same_face(id, kFaceName) ? this : cache::CellCache::face(id);
+ }
+
+ namespace {
+diff --git a/backends/native/runtime/engine/ggml/GgmlCache.h b/backends/native/runtime/engine/ggml/GgmlCache.h
+index 1013e59..d72a2bc 100644
+--- a/backends/native/runtime/engine/ggml/GgmlCache.h
++++ b/backends/native/runtime/engine/ggml/GgmlCache.h
+@@ -66,13 +66,26 @@ class GgmlKvPool {
+     ggml_type emulate = GGML_TYPE_COUNT;
+   };
+
+-  // One allocation of K/V storage, replaced when the pool grows.
++  // When a batched sliding window reaches its cap, only the global layers
++  // need to grow. Keep the sliding tensor descriptors and buffer together.
++  struct FixedWindow {
++    ggml_context_ptr context;
++    ggml_backend_buffer_ptr buffer;
++  };
++
+   struct Storage {
+     ggml_context_ptr context;
+     ggml_backend_buffer_ptr buffer;
++    std::shared_ptr<FixedWindow> fixed;
+     std::vector<Layer> layers;
+-    // Rows of every growing layer.
++    // Growing layers use rows, bounded sliding layers use window_rows.
+     int rows = 0;
++    int window_rows = 0;
++
++    size_t allocated_bytes() const {
++      return ggml_backend_buffer_get_size(buffer.get()) +
++          (fixed ? ggml_backend_buffer_get_size(fixed->buffer.get()) : 0);
++    }
+   };
+
+   // A borrower of the pool's tensors. Growth invalidates every binding before
+@@ -95,14 +108,15 @@ class GgmlKvPool {
+   };
+
+   // `types` holds each layer's storage types; `ring_rows` each layer's fixed
+-  // rows, or 0 for a growing layer. The caches validate head_dims against
+-  // their storage before building a pool.
++  // rows, or 0 for a growing layer. A positive window_capacity caps growth
++  // on batched sliding layers only.
+   GgmlKvPool(
+       const executorch::extension::llm::cache::CacheGeometry& geometry,
+       std::vector<LayerType> types,
+       int initial_rows,
+       int capacity,
+-      std::vector<int> ring_rows);
++      std::vector<int> ring_rows,
++      int window_capacity = 0);
+
+   // Ensures growing layers of at least `rows` rows in `backend`'s default
+   // buffer type, moving the rows it holds into a larger allocation if needed.
+@@ -114,7 +128,8 @@ class GgmlKvPool {
+   void reserve(
+       ggml_backend_t backend,
+       int rows,
+-      const GgmlKvGrowthLimit& limit = {});
++      const GgmlKvGrowthLimit& limit = {},
++      bool print_memory = false);
+
+   bool stores_f32() const;
+
+@@ -163,6 +178,7 @@ class GgmlKvPool {
+   std::vector<LayerType> types_;
+   int initial_rows_;
+   int capacity_;
++  int window_capacity_;
+   ggml_backend_buffer_type_t buffer_type_ = nullptr;
+   std::shared_ptr<const Storage> storage_;
+   std::vector<Binding*> bindings_;
+@@ -199,9 +215,8 @@ class GgmlSequenceCache final
+ };
+
+ // The off-graph KV cache of many sequences for the ggml engine: the neutral
+-// CellCache over a GgmlKvPool whose rows are its cells, every layer growing
+-// toward the pool's capacity. A step's cells and masks come from place_step; a
+-// windowed layer keeps every cell and its mask narrows to the window. With a
++// CellCache over a GgmlKvPool. A step's cells and masks come from place_step.
++// Bounded windows grow only to the controller's physical row limit. With a
+ // DFlash geometry, a step's queries are only its query_rows, and attention
+ // within a sequence is non-causal. Like CellCache, it is not thread-safe:
+ // executables bound to one cache must be serialized.
+diff --git a/backends/native/runtime/engine/ggml/GgmlEngine.h b/backends/native/runtime/engine/ggml/GgmlEngine.h
+index 17481ac..0eb38d4 100644
+--- a/backends/native/runtime/engine/ggml/GgmlEngine.h
++++ b/backends/native/runtime/engine/ggml/GgmlEngine.h
+@@ -71,6 +71,11 @@ struct GgmlEngineOptions {
+   // case, so a hit after another graph ran is laid out in them again. 0
+   // rebuilds the graph on every call; at most 16.
+   size_t max_cached_graphs = 1;
++  // Optional optimizations for Muse's draft_forward on compatible Vulkan
++  // devices. The latter keeps up to six short draft graphs with their own
++  // allocations in place of the default single shared allocation.
++  bool xe2_draft_f16 = false;
++  bool xe2_cache_draft_graphs = false;
+   // For testing: answers in place of the GPU whether it runs an attention
+   // that reads a KV cache over F16 keys and values, so that a test on any
+   // device can exercise the choice of F16 KV caches (see
+@@ -84,7 +89,8 @@ struct GgmlEngineOptions {
+   bool print_graph_ops = false;
+   // Prints, after each compile and when the context is destroyed, the
+   // context's constant and compute buffer bytes and the device's free memory
+-  // to stderr.
++  // to stderr. For a single bounded sequence also report target cache and
++  // compute allocations every 16K positions.
+   bool print_memory = false;
+   // Testing only. Default (false): matrix multiplies with an F16 operand
+   // accumulate in F16 on CUDA, as llama.cpp's cuBLAS GEMMs do. Set: they
+diff --git a/backends/native/runtime/engine/ggml/GgmlExecutor.cpp b/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
+index e8152e7..d6562c1 100644
+--- a/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
++++ b/backends/native/runtime/engine/ggml/GgmlExecutor.cpp
+@@ -71,6 +71,7 @@ struct GgmlLoadPlan {
+   bool q4 = false;
+   std::optional<std::vector<float>> row_scales;
+   bool narrow = false;
++  bool draft_half = false;
+   // Weight-only quantized weights dequantized to F32, with activation
+   // quantization off (dequantize_weight_only_for_testing).
+   bool dequant = false;
+@@ -151,6 +152,8 @@ struct MaskExtent {
+ struct KeyRanges {
+   std::vector<int64_t> extents;
+   std::unordered_map<ValueId, int64_t> starts;
++  int64_t window_keys = 0;
++  std::map<int, int64_t> selected;
+
+   bool operator==(const KeyRanges&) const = default;
+ };
+@@ -476,7 +479,22 @@ class GgmlExecutable final : public EngineExecutable,
+   }
+
+   void execute() override {
++    execute_impl(nullptr);
++  }
++
++  bool execute_argmax(std::vector<int32_t>& tokens) override {
++    if (!vulkan_ || outputs_.empty() ||
++        outputs_[0].meta.dtype != ScalarType::Float ||
++        (!output_rows_.empty() && output_rows_[0].buffer)) {
++      return false;
++    }
++    execute_impl(&tokens);
++    return true;
++  }
++
++  void execute_impl(std::vector<int32_t>* tokens) {
+     executed_ = false;
++    reduce_logits_ = tokens != nullptr;
+     input_rows_.resize(inputs_.size());
+     output_rows_.resize(outputs_.size());
+     for (size_t i = 0; i < inputs_.size(); ++i) {
+@@ -518,7 +536,7 @@ class GgmlExecutable final : public EngineExecutable,
+         step = prepare_offgraph(instance);
+         try {
+           activate(instance);
+-          run(instance);
++          run(instance, tokens, state_.scheduler.get());
+         } catch (...) {
+           release_allocation();
+           throw;
+@@ -528,8 +546,12 @@ class GgmlExecutable final : public EngineExecutable,
+         CachedGraph& cached = cached_graph();
+         step = prepare_offgraph(cached.instance);
+         try {
+-          activate(cached.instance);
+-          run(cached.instance);
++          if (cached.draft) {
++            run(cached.instance, tokens, cached.draft->scheduler.get());
++          } else {
++            activate(cached.instance);
++            run(cached.instance, tokens, state_.scheduler.get());
++          }
+         } catch (...) {
+           release_allocation();
+           cached_graphs_.pop_back();
+@@ -547,6 +569,24 @@ class GgmlExecutable final : public EngineExecutable,
+     }
+     if (valid(offgraph_position_) && kv_cache_.cells != nullptr) {
+       kv_cache_.cells->end_step();
++      if (options_.print_memory && kv_cache_.cells->window_capacity() &&
++          !kv_cache_.cells->block_queries() && kv_cache_.cells->max_seqs() == 1) {
++        // With a single sequence, report growth after a completed forward.
++        const auto& positions = offgraph_step_->positions;
++        constexpr int interval = 16384;
++        const int end = positions.back() + 1;
++        if (end / interval != positions.front() / interval) {
++          std::fprintf(
++              stderr,
++              "ggml cache: %d positions, %d window rows, %d pool rows, "
++              "%zu KV bytes, %zu compute bytes\n",
++              end,
++              offgraph_storage_->window_rows,
++              offgraph_storage_->rows,
++              offgraph_storage_->allocated_bytes(),
++              state_.compute_buffer_bytes);
++        }
++      }
+     }
+     executed_ = true;
+   }
+@@ -557,6 +597,9 @@ class GgmlExecutable final : public EngineExecutable,
+     if (!executed_) {
+       throw std::logic_error("ggml: output requested before execute");
+     }
++    if (i == 0 && reduce_logits_) {
++      throw std::logic_error("ggml: logits were reduced on the device");
++    }
+     if (i < output_rows_.size() && output_rows_[i].buffer != nullptr) {
+       throw std::logic_error("ggml: this output writes a rows buffer");
+     }
+@@ -571,12 +614,41 @@ class GgmlExecutable final : public EngineExecutable,
+   }
+
+  private:
++  // Accepted token counts continually change the number of context rows.
++  // A short draft can reuse its allocation as well as its lowered graph.
++  // Each owns its scheduler so that switching shapes never reuses a layout
++  // built for another graph. All executions and readbacks are synchronous.
++  struct DraftBuffers {
++    GgmlContextState& state;
++    ggml_backend_sched_ptr scheduler;
++    size_t bytes = 0;
++
++    DraftBuffers(GgmlContextState& context, ggml_backend_sched_ptr layout)
++        : state(context), scheduler(std::move(layout)) {
++      for (const auto& backend : state.backends) {
++        bytes += ggml_backend_sched_get_buffer_size(
++            scheduler.get(), backend.get());
++      }
++      state.cached_compute_bytes += bytes;
++      state.compute_buffer_bytes += bytes;
++      state.compute_buffer_peak_bytes = std::max(
++          state.compute_buffer_peak_bytes, state.compute_buffer_bytes);
++      ++state.compute_buffer_allocations;
++    }
++
++    ~DraftBuffers() {
++      state.compute_buffer_bytes -= bytes;
++      state.cached_compute_bytes -= bytes;
++    }
++  };
++
+   struct CachedGraph {
+     std::vector<std::vector<int64_t>> input_sizes;
+     // Attention key ranges and host flags follow input values (positions), so
+     // they are part of the key along with the input shapes.
+     HostKey host_key;
+     GraphInstance instance;
++    std::unique_ptr<DraftBuffers> draft;
+   };
+
+   // Lowering depends on input shapes, constants and the attention key ranges
+@@ -585,7 +657,8 @@ class GgmlExecutable final : public EngineExecutable,
+   CachedGraph& cached_graph() {
+     HostKey host_key = evaluate_host_key();
+     const auto same_key = [this, &host_key](const CachedGraph& cached) {
+-      if (cached.host_key != host_key) {
++      if (cached.host_key != host_key ||
++          (cached.instance.argmax != nullptr) != reduce_logits_) {
+         return false;
+       }
+       for (size_t i = 0; i < inputs_.size(); ++i) {
+@@ -615,6 +688,9 @@ class GgmlExecutable final : public EngineExecutable,
+     for (const InputSlot& input : inputs_) {
+       cached.input_sizes.push_back(input.sizes);
+     }
++    if (cache_draft_graphs_) {
++      retain_draft_buffers(cached);
++    }
+     cached_graphs_.push_back(std::move(cached));
+     return cached_graphs_.back();
+   }
+@@ -638,17 +714,44 @@ class GgmlExecutable final : public EngineExecutable,
+
+   // The scheduler otherwise keeps graph inputs on the CPU backend and copies
+   // them into GPU splits once per consuming view.
+-  void place_uploads(const GraphInstance& instance) const {
++  void place_uploads(
++      const GraphInstance& instance,
++      ggml_backend_sched_t scheduler) const {
+     for (const Upload& upload : instance.uploads) {
+       ggml_backend_sched_set_tensor_backend(
+-          state_.scheduler.get(), upload.tensor, primary_backend_);
++          scheduler, upload.tensor, primary_backend_);
+     }
+     for (const RowsIndex& rows : instance.rows_indices) {
+       ggml_backend_sched_set_tensor_backend(
+-          state_.scheduler.get(), rows.index, primary_backend_);
++          scheduler, rows.index, primary_backend_);
+     }
+   }
+
++  // Only retain small decode steps. Larger shapes, allocation failures and
++  // shapes over the retention budget use the existing shared reservation.
++  void retain_draft_buffers(CachedGraph& cached) {
++    constexpr size_t budget = 64 * 1024 * 1024;
++    const auto& sizes = cached.input_sizes;
++    if (sizes.size() != 5 || sizes[0].size() != 2 || sizes[1].size() != 3 ||
++        sizes[0][0] < 1 || sizes[0][0] > 4 ||
++        sizes[0][1] > 16 / sizes[0][0] || sizes[1][1] > 16) {
++      return;
++    }
++    const GraphInstance& instance = cached.instance;
++    auto scheduler = make_scheduler(scheduler_size(instance));
++    restore_built_state(instance);
++    place_uploads(instance, scheduler.get());
++    if (ggml_backend_sched_alloc_graph(scheduler.get(), instance.graph)) {
++      auto buffers =
++          std::make_unique<DraftBuffers>(state_, std::move(scheduler));
++      if (state_.cached_compute_bytes <= budget) {
++        cached.draft = std::move(buffers);
++        return;
++      }
++    }
++    restore_built_state(instance);
++  }
++
+   // Allocates `instance` from the context's compute buffers unless it holds
+   // their allocation already. The buffers are reserved for every method's
+   // worst case, so this only lays the graph out in them, from a plan made for
+@@ -661,7 +764,7 @@ class GgmlExecutable final : public EngineExecutable,
+     }
+     reserve_in_scheduler(instance);
+     restore_built_state(instance);
+-    place_uploads(instance);
++    place_uploads(instance, scheduler);
+     if (!ggml_backend_sched_alloc_graph(scheduler, instance.graph)) {
+       ggml_backend_sched_reset(scheduler);
+       throw std::runtime_error("ggml: failed to allocate execution graph");
+@@ -723,7 +826,7 @@ class GgmlExecutable final : public EngineExecutable,
+     ggml_backend_sched_reset(scheduler);
+     state_.allocated = nullptr;
+     restore_built_state(instance);
+-    place_uploads(instance);
++    place_uploads(instance, scheduler);
+     if (!ggml_backend_sched_reserve(scheduler, instance.graph)) {
+       throw std::runtime_error("ggml: failed to reserve compute buffers");
+     }
+@@ -743,7 +846,7 @@ class GgmlExecutable final : public EngineExecutable,
+     state_.allocated = nullptr;
+     state_.scheduler = make_scheduler(size);
+     state_.scheduler_size = size;
+-    state_.compute_buffer_bytes = 0;
++    state_.compute_buffer_bytes = state_.cached_compute_bytes;
+     std::erase_if(
+         state_.reserved, [](const auto& graph) { return graph.expired(); });
+     for (const auto& reserved : state_.reserved) {
+@@ -755,7 +858,7 @@ class GgmlExecutable final : public EngineExecutable,
+   }
+
+   void track_compute_buffers() {
+-    size_t bytes = 0;
++    size_t bytes = state_.cached_compute_bytes;
+     // cppcheck-suppress-begin useStlAlgorithm ; the explicit loop reads clearer
+     // here
+     for (const ggml_backend_ptr& backend : state_.backends) {
+@@ -771,8 +874,10 @@ class GgmlExecutable final : public EngineExecutable,
+         std::max(state_.compute_buffer_peak_bytes, bytes);
+   }
+
+-  void run(const GraphInstance& instance) {
+-    ggml_backend_sched_t scheduler = state_.scheduler.get();
++  void run(
++      const GraphInstance& instance,
++      std::vector<int32_t>* tokens,
++      ggml_backend_sched_t scheduler) {
+     for (const Upload& upload : instance.uploads) {
+       if (upload.tensor->buffer == nullptr) {
+         continue;
+@@ -798,7 +903,7 @@ class GgmlExecutable final : public EngineExecutable,
+     }
+     size_t staged = 0;
+     for (size_t i = 0; i < outputs_.size(); ++i) {
+-      if (output_rows_[i].buffer == nullptr) {
++      if (output_rows_[i].buffer == nullptr && !(tokens && i == 0)) {
+         staged += GGML_PAD(
+             ggml_nbytes(instance.outputs.at(i).tensor), kStagingAlignment);
+       }
+@@ -808,6 +913,17 @@ class GgmlExecutable final : public EngineExecutable,
+       OutputSlot& output = outputs_[i];
+       ggml_tensor* tensor = instance.outputs.at(i).tensor;
+       output.sizes = instance.outputs.at(i).sizes;
++      if (tokens && i == 0) {
++        tokens->resize(ggml_nelements(instance.argmax));
++        ggml_backend_tensor_get(
++            instance.argmax,
++            tokens->data(),
++            0,
++            tokens->size() * sizeof(int32_t));
++        output.data = nullptr;
++        output.nbytes = 0;
++        continue;
++      }
+       if (output_rows_[i].buffer != nullptr) {
+         output.data = nullptr;
+         output.nbytes = 0;
+@@ -879,6 +995,7 @@ class GgmlExecutable final : public EngineExecutable,
+         options_.cuda_f32_accumulation_for_testing && registry == "CUDA";
+     f16_kv_caches_ = !options_.f32_gpu_kv_cache_for_testing &&
+         (registry == "CUDA" || registry == "ROCm");
++    vulkan_ = registry == "Vulkan";
+     gpu_device_ = device;
+     // A failed setup publishes nothing, so a later compile starts it over.
+     if (state_.backends.empty()) {
+@@ -925,6 +1042,29 @@ class GgmlExecutable final : public EngineExecutable,
+       state_.primary_backend = state_.backends.front().get();
+     }
+     primary_backend_ = state_.primary_backend;
++    if (vulkan_ && options_.flash_attention != GgmlFlashAttention::Off &&
++        !options_.f32_attention_kv_for_testing) {
++      supports_kv_rows_ = reinterpret_cast<SupportsKvRows>(
++          ggml_backend_reg_get_proc_address(
++              ggml_backend_dev_backend_reg(device),
++              "ggml_backend_vk_xe2_kv_rows"));
++    }
++    if (vulkan_ && method_.name == "draft_forward" &&
++        (options_.xe2_draft_f16 || options_.xe2_cache_draft_graphs)) {
++      // A stock ggml module need not export the capability query.
++      using Xe2Decode = bool (*)(ggml_backend_t);
++      const auto supported = reinterpret_cast<Xe2Decode>(
++          ggml_backend_reg_get_proc_address(
++              ggml_backend_dev_backend_reg(device),
++              "ggml_backend_vk_xe2_decode"));
++      if (supported && supported(primary_backend_)) {
++        draft_half_ = options_.xe2_draft_f16;
++        if (options_.xe2_cache_draft_graphs && options_.max_cached_graphs == 1) {
++          cache_draft_graphs_ = true;
++          options_.max_cached_graphs = 6;
++        }
++      }
++    }
+   }
+
+   // The scheduler hashes a graph's nodes and leafs and splits it at most once
+@@ -1722,6 +1862,22 @@ class GgmlExecutable final : public EngineExecutable,
+       std::memcpy(factors.data(), scales->second.data(), factors.size());
+       record("scaled:" + factors);
+     }
++    // DFlash2 stores these projections in F32, but their XMX products
++    // consume half weights. Convert once, without changing the target,
++    // shared embeddings, or any quantized or mutable tensor.
++    if (draft_half_ && binding.has_data && !binding.mutated &&
++        !is_state(binding) && !plan.scales && !plan.dequant && !plan.q4 &&
++        plan.type == GGML_TYPE_F32 && meta.dtype == ScalarType::Float &&
++        plan.sizes.size() == 2 && plan.sizes[1] == 6656 &&
++        binding.key.starts_with("draft_forward/draft.") &&
++        ((plan.sizes[0] == 1664 &&
++          binding.key.ends_with("_conv.kernel_projection.weight")) ||
++         (plan.sizes[0] == 256 &&
++          binding.key.ends_with("candidate_selector.hidden_projection.weight")))) {
++      plan.type = GGML_TYPE_F16;
++      plan.draft_half = true;
++      record("draft_fp16");
++    }
+     return plan;
+   }
+
+@@ -1824,7 +1980,7 @@ class GgmlExecutable final : public EngineExecutable,
+       const LoadPlan& plan) const {
+     if (!binding.has_data || binding.mutated ||
+         constant_binding(binding.value_id) == nullptr || plan.q4 ||
+-        plan.narrow || plan.dequant || plan.row_scales ||
++        plan.narrow || plan.dequant || plan.draft_half || plan.row_scales ||
+         plan.scales != nullptr ||
+         ggml_backend_dev_type(ggml_backend_get_device(primary_backend_)) !=
+             GGML_BACKEND_DEVICE_TYPE_CPU) {
+@@ -1956,7 +2112,8 @@ class GgmlExecutable final : public EngineExecutable,
+       recorded->scales = nullptr;
+       shared.plan = std::move(recorded);
+       shared.meta = method_.graph.value(binding.value_id).tensor_meta();
+-      shared.derived = plan.row_scales || plan.scales != nullptr;
++      shared.derived =
++          plan.row_scales || plan.scales != nullptr || plan.draft_half;
+       if (std::optional<OwnedBytes> view = in_place_view(binding, plan)) {
+         Placed& group = mapped[package_.constant_info(binding.key)->package_id];
+         if (!group.block) {
+@@ -2136,7 +2293,8 @@ class GgmlExecutable final : public EngineExecutable,
+             binding.key + "'");
+       }
+       const LoadPlan& plan = plans.at(binding.value_id);
+-      if (!plan.q4 && !plan.narrow && !plan.dequant && host_buffer) {
++      if (!plan.q4 && !plan.narrow && !plan.dequant && !plan.draft_half &&
++          host_buffer) {
+         if (ggml_nbytes(tensor) != expected) {
+           throw std::runtime_error(
+               "ggml: stored byte count disagrees with ggml tensor '" +
+@@ -2152,7 +2310,7 @@ class GgmlExecutable final : public EngineExecutable,
+         continue;
+       }
+       const std::optional<OwnedBytes> bytes =
+-          plan.q4 || plan.narrow || plan.dequant
++          plan.q4 || plan.narrow || plan.dequant || plan.draft_half
+           ? read_constant(binding.key)
+           // Device uploads go through a heap copy: ROCm fails to pin a
+           // file-backed mapping, and ggml_backend_tensor_set from one is
+@@ -2176,6 +2334,13 @@ class GgmlExecutable final : public EngineExecutable,
+           loaded += ggml_nbytes(row_scales);
+         }
+         span = converted;
++      } else if (plan.draft_half) {
++        converted.resize(ggml_nbytes(tensor));
++        ggml_fp32_to_fp16_row(
++            reinterpret_cast<const float*>(span.data()),
++            reinterpret_cast<ggml_fp16_t*>(converted.data()),
++            ggml_nelements(tensor));
++        span = converted;
+       } else if (plan.narrow) {
+         converted = narrow_to_int32(span);
+         span = converted;
+@@ -3063,11 +3228,19 @@ class GgmlExecutable final : public EngineExecutable,
+     }
+     if (valid(offgraph_position_)) {
+       // The cache rows the step reads, bucketed like masks.
+-      const int64_t needed = offgraph_step_->rows;
+-      out.extents.push_back(std::min<int64_t>(
+-          offgraph_storage_->rows,
+-          (needed + kKeyExtentBucket - 1) / kKeyExtentBucket *
+-              kKeyExtentBucket));
++      const auto bucket = [](int64_t rows, int64_t capacity) {
++        return std::min(
++            capacity,
++            (rows + kKeyExtentBucket - 1) / kKeyExtentBucket * kKeyExtentBucket);
++      };
++      out.extents.push_back(
++          bucket(offgraph_step_->rows, offgraph_storage_->rows));
++      if (offgraph_storage_->window_rows && kv_cache_.cells != nullptr) {
++        out.window_keys = bucket(
++            kv_cache_.cells->window_read_rows(),
++            offgraph_storage_->window_rows);
++        select_key_rows(out);
++      }
+     }
+     return out;
+   }
+@@ -3106,6 +3279,16 @@ class GgmlExecutable final : public EngineExecutable,
+             "position tensor");
+       }
+       offgraph_position_ = position_id;
++      // A selected mask is shared by all layers with this window. Only
++      // enable it for the query layout the Vulkan gather path accepts.
++      if (supports_kv_rows_) {
++        const auto q = require_arg(node, "q", 0).arg.as_tensor().id;
++        const auto& shape = method_.graph.value(q).tensor_meta().sizes;
++        if (shape.size() != 4 || shape[0] != 1 || shape[1] != 32 ||
++            shape[3] != 128) {
++          supports_kv_rows_ = nullptr;
++        }
++      }
+     }
+     if (!valid(offgraph_position_)) {
+       return;
+@@ -3141,7 +3324,8 @@ class GgmlExecutable final : public EngineExecutable,
+         primary_backend_,
+         static_cast<int>(rows),
+         {.headroom_bytes =
+-             state_.compute_buffer_peak_bytes + kKvGrowthSlackBytes});
++             state_.compute_buffer_peak_bytes + kKvGrowthSlackBytes},
++        options_.print_memory);
+     if (offgraph_storage_) {
+       return;
+     }
+@@ -3152,6 +3336,12 @@ class GgmlExecutable final : public EngineExecutable,
+             kv_cache_.cells != nullptr && kv_cache_.cells->block_queries()};
+     cache.layers.reserve(storage->layers.size());
+     for (const GgmlKvPool::Layer& layer : storage->layers) {
++      if (supports_kv_rows_ &&
++          (layer.ring || layer.k->ne[0] != 128 || layer.k->ne[2] != 2 ||
++           layer.k->type != layer.v->type ||
++           !supports_kv_rows_(primary_backend_, layer.k->type))) {
++        supports_kv_rows_ = nullptr;
++      }
+       cache.layers.push_back(
+           {.k = layer.k,
+            .v = layer.v,
+@@ -3168,8 +3358,54 @@ class GgmlExecutable final : public EngineExecutable,
+     std::vector<int32_t> positions;
+     // Cache rows the step reads, which storage must hold.
+     int64_t rows;
++    // Row numbers are step inputs. Only their counts belong in the graph key.
++    std::map<int, std::vector<int32_t>> selected;
+   };
+
++  void select_key_rows(KeyRanges& ranges) {
++    auto& current = *offgraph_step_;
++    const auto& pos = current.positions;
++    if (!supports_kv_rows_ || offgraph_cache_.block_queries ||
++        pos.size() <= 16 || pos.size() > 512) {
++      return;
++    }
++    const auto [first, last] = std::minmax_element(pos.begin(), pos.end());
++    std::unordered_set<int> visited;
++    for (size_t i = 0; i < offgraph_cache_.layers.size(); ++i) {
++      const auto& layer = offgraph_cache_.layers[i];
++      const int window = layer.window;
++      if (!visited.insert(window).second) {
++        continue;
++      }
++      const auto* step = kv_cache_.cells->place_step(
++          static_cast<int>(i), pos.data(), static_cast<int>(pos.size()));
++      if (!step || step->key_positions.empty() || step->read_len < 4096) {
++        continue;
++      }
++      // Omit only tiles hidden from every query, keeping their reduction order.
++      const int oldest = window ? std::max(0, *first - window + 1) : 0;
++      auto rows = step->visible_rows(oldest, *last, 16);
++      const int64_t keys =
++          (rows.size() + kKeyExtentBucket - 1) / kKeyExtentBucket *
++          kKeyExtentBucket;
++      if (!keys || keys > 262144 || keys * 4 > step->read_len * 3LL) {
++        continue;
++      }
++      rows.resize(keys, -1);
++      ranges.selected.emplace(window, keys);
++      current.selected.emplace(window, std::move(rows));
++      if (options_.print_memory) {
++        std::fprintf(
++            stderr,
++            "ggml selected rows: window %d, queries %zu, physical %d, keys %lld\n",
++            window,
++            pos.size(),
++            step->read_len,
++            static_cast<long long>(keys));
++      }
++    }
++  }
++
+   // Reads the step's positions on the host, one per token, and checks them
+   // against the cache.
+   OffGraphStep checked_offgraph_step() {
+@@ -3205,7 +3441,8 @@ class GgmlExecutable final : public EngineExecutable,
+             "ggml: the cell cache refused the step: declare it first, with "
+             "positions continuing each sequence and room in the pool");
+       }
+-      step.rows = placed->read_len;
++      // Layer zero can slide while other layers still need the entire prefix.
++      step.rows = kv_cache_.cells->read_rows();
+       return step;
+     }
+     step.rows = checked_sequence_step(step.positions);
+@@ -3337,7 +3574,7 @@ class GgmlExecutable final : public EngineExecutable,
+           group.layer,
+           offgraph_step_->positions.data(),
+           static_cast<int>(slots.tokens));
+-      if (step == nullptr || step->read_len > group.keys ||
++      if (step == nullptr || (!group.kv_rows && step->read_len > group.keys) ||
+           static_cast<int64_t>(step->cells.size()) != slots.tokens) {
+         throw std::logic_error("ggml: the cell step does not fit the graph");
+       }
+@@ -3351,12 +3588,48 @@ class GgmlExecutable final : public EngineExecutable,
+       std::vector<uint8_t>& rows = instance.uploads[group.rows].bytes;
+       rows.resize(step->cells.size() * sizeof(int32_t));
+       std::memcpy(rows.data(), step->cells.data(), rows.size());
++      const auto* positions = &step->key_positions;
++      std::vector<int32_t> selected;
++      if (group.kv_rows) {
++        const auto& indices = offgraph_step_->selected.at(group.window);
++        if (static_cast<int64_t>(indices.size()) != group.keys ||
++            positions->empty()) {
++          throw std::logic_error("ggml: selected KV rows do not fit the graph");
++        }
++        auto& bytes = instance.uploads[*group.kv_rows].bytes;
++        bytes.resize(indices.size() * sizeof(int32_t));
++        std::memcpy(bytes.data(), indices.data(), bytes.size());
++        selected.reserve(indices.size());
++        for (const int32_t row : indices) {
++          selected.push_back(row < 0 ? -1 : positions->at(row));
++        }
++        positions = &selected;
++      }
+       std::vector<uint8_t>& mask = instance.uploads[group.mask].bytes;
+       mask.resize(
+           static_cast<size_t>(slots.queries * group.keys) *
+           sizeof(ggml_fp16_t));
+       auto* bias = reinterpret_cast<ggml_fp16_t*>(mask.data());
+       for (int64_t i = 0; i < slots.queries; ++i) {
++        if (step->causal_prefix) {
++          auto* start = bias + i * group.keys;
++          auto* stop = start + step->cells[i] + 1;
++          std::fill(start, stop, attend);
++          std::fill(stop, start + group.keys, masked);
++          continue;
++        }
++        if (!positions->empty()) {
++          const int32_t query = offgraph_step_->positions[i];
++          const int32_t oldest =
++              group.window ? std::max(0, query - group.window + 1) : 0;
++          auto* dst = bias + i * group.keys;
++          for (size_t j = 0; j < positions->size(); ++j) {
++            const int32_t key = (*positions)[j];
++            dst[j] = oldest <= key && key <= query ? attend : masked;
++          }
++          std::fill(dst + positions->size(), dst + group.keys, masked);
++          continue;
++        }
+         const int64_t row =
+             block_queries && !step->query_rows_only ? step->query_rows[i] : i;
+         const uint8_t* bits = step->mask_bits.data() + row * step->read_len;
+@@ -3667,6 +3940,12 @@ class GgmlExecutable final : public EngineExecutable,
+   std::unordered_map<ValueId, std::string> constant_keys_;
+   // Float scales of the Q4_0 weights with unit block scales, by weight.
+   std::unordered_map<ValueId, ggml_tensor*> row_scales_;
++  bool vulkan_ = false;
++  bool draft_half_ = false;
++  using SupportsKvRows = bool (*)(ggml_backend_t, ggml_type);
++  SupportsKvRows supports_kv_rows_ = nullptr;
++  bool cache_draft_graphs_ = false;
++  bool reduce_logits_ = false;
+   bool executed_ = false;
+   std::unordered_map<ValueId, ggml_tensor*> rope_factors_;
+   ggml_context_ptr rope_context_;
+@@ -3780,6 +4059,8 @@ GraphInstance GgmlExecutable::build_graph(
+   OffGraphCacheBinding offgraph_cache = offgraph_cache_;
+   if (valid(offgraph_position_)) {
+     offgraph_cache.keys = key_ranges.extents.back();
++    offgraph_cache.window_keys = key_ranges.window_keys;
++    offgraph_cache.selected = key_ranges.selected;
+   }
+   GraphBuilder builder = graph_builder(
+       std::move(truncated),
+@@ -3791,6 +4072,19 @@ GraphInstance GgmlExecutable::build_graph(
+         input_rows_tensors(input_rows_), output_rows_tensors(output_rows_));
+   }
+   GraphInstance instance = builder.build();
++  if (bind_rows && reduce_logits_) {
++    // The off-graph cache and tap outputs are shared with the original
++    // forward. Reduce only the vocabulary axis, preserving row order.
++    auto* ctx = instance.context.get();
++    auto* scores = instance.outputs.at(0).tensor;
++    if (scores->type != GGML_TYPE_F32 || !ggml_is_contiguous(scores)) {
++      throw std::runtime_error("ggml: expected contiguous FP32 logits");
++    }
++    auto* rows = ggml_reshape_2d(ctx, scores, scores->ne[0], ggml_nrows(scores));
++    instance.argmax = ggml_argmax(ctx, rows);
++    ggml_set_output(instance.argmax);
++    ggml_build_forward_expand(instance.graph, instance.argmax);
++  }
+   // A device without the gather or the row write would have the scheduler
+   // stage the rows through another backend.
+   if (std::ranges::any_of(instance.rows_indices, [this](const RowsIndex& rows) {
+diff --git a/backends/native/runtime/engine/ggml/GgmlExecutor.h b/backends/native/runtime/engine/ggml/GgmlExecutor.h
+index f9f8b0d..733d409 100644
+--- a/backends/native/runtime/engine/ggml/GgmlExecutor.h
++++ b/backends/native/runtime/engine/ggml/GgmlExecutor.h
+@@ -155,8 +155,8 @@ struct GgmlContextState {
+   // Bytes of the constants compiles bound in place in a mapped package.
+   size_t in_place_bytes = 0;
+
+-  // The backends every executable of the context runs on, and the one
+-  // scheduler whose compute buffers all their graphs allocate from. Each
++  // The backends every executable of the context runs on, and the shared
++  // scheduler whose compute buffers serve all graph shapes. Each
+   // compile reserves the buffers for its method's worst-case graph, which
+   // `reserved` keeps for the scheduler's next growth.
+   std::vector<ggml_backend_ptr> backends;
+@@ -166,8 +166,9 @@ struct GgmlContextState {
+   std::vector<std::weak_ptr<const ggml_detail::GraphInstance>> reserved;
+   // The graph the scheduler holds an allocation for, or null.
+   const ggml_cgraph* allocated = nullptr;
+-  // Bytes of the scheduler's compute buffers, the most they have held, and
+-  // how often they grew.
++  // Retained allocations of short draft graphs, included in the total
++  // compute bytes, high water mark and allocation count below.
++  size_t cached_compute_bytes = 0;
+   size_t compute_buffer_bytes = 0;
+   size_t compute_buffer_peak_bytes = 0;
+   size_t compute_buffer_allocations = 0;
+diff --git a/backends/native/runtime/engine/ggml/GgmlGraphBuilder.h b/backends/native/runtime/engine/ggml/GgmlGraphBuilder.h
+index 64ada4c..e9dfb66 100644
+--- a/backends/native/runtime/engine/ggml/GgmlGraphBuilder.h
++++ b/backends/native/runtime/engine/ggml/GgmlGraphBuilder.h
+@@ -108,7 +108,7 @@ struct OffGraphCacheBinding {
+     ggml_tensor* v = nullptr;
+     // The layer's sliding window, 0 for none; layers sharing one share a mask.
+     int window = 0;
+-    // A ring layer attends all its rows; any other, the first `keys`.
++    // A ring attends all rows. Growing layers clip `keys` to their own cap.
+     bool ring = false;
+     // Block type rows are quantized and dequantized through before they are
+     // written to floating storage (emulated quantized storage);
+@@ -118,6 +118,10 @@ struct OffGraphCacheBinding {
+   std::vector<Layer> layers;
+   // Rows a non-ring layer's attention reads, a prefix of its storage.
+   int64_t keys = 0;
++  // A bounded sliding layer can read a shorter prefix of the same pool.
++  int64_t window_keys = 0;
++  // Selected key count per window policy, when using indexed attention.
++  std::map<int, int64_t> selected;
+   // A DFlash cell cache: q holds only the step's query_rows, at most the K/V
+   // rows it writes.
+   bool block_queries = false;
+@@ -135,6 +139,7 @@ struct OffGraphUploads {
+     // F16 [queries, keys]: additive mask of the rows each query attends.
+     size_t mask = 0;
+     int64_t keys = 0;
++    std::optional<size_t> kv_rows;
+   };
+   // K/V rows the step writes.
+   int64_t tokens = 0;
+@@ -171,6 +176,7 @@ struct GraphInstance {
+   ggml_cgraph* graph = nullptr;
+   std::vector<Upload> uploads;
+   std::vector<TensorRef> outputs;
++  ggml_tensor* argmax = nullptr;
+   std::vector<RowsIndex> rows_indices;
+   // Input-driven row indices, rechecked on every replay.
+   std::vector<RowIndexCheck> row_index_checks;
+diff --git a/backends/native/runtime/engine/ggml/GgmlLowerAttention.cpp b/backends/native/runtime/engine/ggml/GgmlLowerAttention.cpp
+index 68232dd..27a9383 100644
+--- a/backends/native/runtime/engine/ggml/GgmlLowerAttention.cpp
++++ b/backends/native/runtime/engine/ggml/GgmlLowerAttention.cpp
+@@ -687,7 +687,14 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
+         "ggml: update_and_attend layer " + std::to_string(layer) +
+         " K/V shape disagrees with the cache geometry");
+   }
+-  const int64_t keys = ring ? k_cache->ne[1] : offgraph_cache_->keys;
++  const int64_t extent = window && offgraph_cache_->window_keys
++      ? offgraph_cache_->window_keys
++      : offgraph_cache_->keys;
++  const int64_t physical_keys =
++      ring ? k_cache->ne[1] : std::min<int64_t>(k_cache->ne[1], extent);
++  const auto selected = offgraph_cache_->selected.find(window);
++  const bool indexed = selected != offgraph_cache_->selected.end();
++  const int64_t keys = indexed ? selected->second : physical_keys;
+   ggml_context* ctx = instance_.context.get();
+   if (!instance_.offgraph) {
+     instance_.offgraph = OffGraphUploads{.tokens = tokens, .queries = queries};
+@@ -717,6 +724,13 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
+     instance_.uploads.push_back(Upload{.tensor = rows});
+     instance_.uploads.push_back(Upload{.tensor = mask});
+     group = groups.end() - 1;
++    if (indexed) {
++      auto* indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, keys);
++      ggml_format_name(indices, "kv_cache.selected.w%d", window);
++      ggml_set_input(indices);
++      group->kv_rows = instance_.uploads.size();
++      instance_.uploads.push_back(Upload{.tensor = indices});
++    }
+   } else if (group->keys != keys) {
+     throw std::runtime_error(
+         "ggml: update_and_attend layers with one window must hold the same "
+@@ -751,7 +765,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
+         ctx,
+         written,
+         cache->ne[0],
+-        keys,
++        physical_keys,
+         cache->ne[2],
+         cache->nb[1],
+         cache->nb[2],
+@@ -775,7 +789,22 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
+     q = skip_f16_cast(q);
+   }
+   const auto scale = static_cast<float>(float_arg(node, "scale", 5, 1.0));
+-  ggml_tensor* result = attend(as_f32(q), k, v, mask, scale);
++  ggml_tensor* result;
++  if (group->kv_rows) {
++    result = ggml_flash_attn_ext_rows(
++        ctx,
++        as_f32(q),
++        k,
++        v,
++        mask,
++        instance_.uploads[*group->kv_rows].tensor,
++        scale,
++        0.0f,
++        0.0f);
++    ggml_prec_set_acc(result, GGML_PREC_F32);
++  } else {
++    result = attend(as_f32(q), k, v, mask, scale);
++  }
+   // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
+   TensorRef out{
+       ggml_permute(ctx, result, 0, 2, 1, 3),
+diff --git a/backends/native/runtime/engine/ggml/GgmlLowerElementwise.cpp b/backends/native/runtime/engine/ggml/GgmlLowerElementwise.cpp
+index 6c1d3dd..1bb025c 100644
+--- a/backends/native/runtime/engine/ggml/GgmlLowerElementwise.cpp
++++ b/backends/native/runtime/engine/ggml/GgmlLowerElementwise.cpp
+@@ -38,7 +38,13 @@ dimension_product(const std::vector<int64_t>& sizes, size_t begin, size_t end) {
+ } // namespace
+
+ void GraphBuilder::lower_rms_norm(const Node& node) {
+-  const TensorRef input = tensor_arg(node, "input", 0);
++  // Both the CPU and Vulkan kernels read the outer strides. Avoid
++  // materializing a deferred head/token transpose for contiguous F32 rows.
++  TensorRef input = view_arg(node, "input", 0);
++  if (input.tensor->type != GGML_TYPE_F32 ||
++      input.tensor->nb[0] != sizeof(float)) {
++    input = tensor_arg(node, "input", 0);
++  }
+   const std::vector<int64_t> normalized =
+       int_list(require_arg(node, "normalized_shape", 1).arg);
+   if (input.sizes.empty() || normalized.size() != 1 ||
+diff --git a/backends/native/test/runtime/ggml/test_ggml_engine.cpp b/backends/native/test/runtime/ggml/test_ggml_engine.cpp
+index f9e211f..31e6192 100644
+--- a/backends/native/test/runtime/ggml/test_ggml_engine.cpp
++++ b/backends/native/test/runtime/ggml/test_ggml_engine.cpp
+@@ -5495,6 +5495,65 @@ TEST(GgmlEngineTest, KvGrowthWithoutADeviceMemoryReportIsNotChecked) {
+   EXPECT_EQ(pool.storage()->rows, 32);
+ }
+
++// Sliding layers share their allocation across later global growth, even
++// when the global layers' head stride changes on each growth.
++TEST(GgmlEngineTest, CappedWindowSurvivesGlobalGrowth) {
++  ggml_backend_ptr cpu(
++      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
++  ASSERT_NE(cpu, nullptr);
++  const kv::LayerGeometry sliding{
++      .policy = {.kind = kv::LayerPolicy::Kind::Ring, .window = 16},
++      .n_kv_heads = 2,
++      .head_dim = 128};
++  const kv::LayerGeometry global{.n_kv_heads = 2, .head_dim = 128};
++  for (const auto type : {GGML_TYPE_F16, GGML_TYPE_Q4_1}) {
++    GgmlKvPool pool(
++        kv::CacheGeometry{{sliding, global, sliding}},
++        {{GGML_TYPE_F16}, {type}, {GGML_TYPE_F16}},
++        32,
++        256,
++        {0, 0, 0},
++        47);
++    pool.reserve(cpu.get(), 32);
++    ASSERT_EQ(pool.storage()->fixed, nullptr);
++    for (size_t i = 0; i < 3; ++i) {
++      const auto& layer = pool.storage()->layers[i];
++      for (auto* t : {layer.k, layer.v}) {
++        const auto tag = static_cast<uint8_t>(1 + i * 4 + (t == layer.v ? 2 : 0));
++        std::vector<uint8_t> data(32 * t->nb[1], tag);
++        ggml_backend_tensor_set(t, data.data(), 0, data.size());
++        std::fill(data.begin(), data.end(), tag + 1);
++        ggml_backend_tensor_set(t, data.data(), t->nb[2], data.size());
++      }
++    }
++    pool.reserve(cpu.get(), 33);
++    ASSERT_NE(pool.storage()->fixed, nullptr);
++    EXPECT_EQ(pool.storage()->window_rows, 64);
++    const auto* first_k = pool.storage()->layers[0].k;
++    const auto* last_v = pool.storage()->layers[2].v;
++    std::weak_ptr<const GgmlKvPool::Storage> old = pool.storage();
++    pool.reserve(cpu.get(), 65);
++    EXPECT_TRUE(old.expired());
++    pool.reserve(cpu.get(), 129);
++    EXPECT_EQ(pool.storage()->rows, 256);
++    EXPECT_EQ(pool.storage()->layers[0].k, first_k);
++    EXPECT_EQ(pool.storage()->layers[2].v, last_v);
++    for (size_t i = 0; i < 3; ++i) {
++      const auto& layer = pool.storage()->layers[i];
++      for (auto* t : {layer.k, layer.v}) {
++        EXPECT_EQ(t->ne[1], i == 1 ? 256 : 64);
++        const auto tag = static_cast<uint8_t>(1 + i * 4 + (t == layer.v ? 2 : 0));
++        std::vector<uint8_t> actual(ggml_nbytes(t));
++        std::vector<uint8_t> expected(actual.size(), 0);
++        ggml_backend_tensor_get(t, actual.data(), 0, actual.size());
++        std::fill_n(expected.data(), 32 * t->nb[1], tag);
++        std::fill_n(expected.data() + t->nb[2], 32 * t->nb[1], tag + 1);
++        EXPECT_EQ(actual, expected);
++      }
++    }
++  }
++}
++
+ // A growth takes the doubling if it fits, else the most rows in multiples of
+ // 64 that fit, else exactly the rows asked for; storage here takes 1,000
+ // bytes a row, padded to 4,096.
+diff --git a/examples/models/muse-glimmer/runtime/backend_factory.cpp b/examples/models/muse-glimmer/runtime/backend_factory.cpp
+index a31bef1..3286f10 100644
+--- a/examples/models/muse-glimmer/runtime/backend_factory.cpp
++++ b/examples/models/muse-glimmer/runtime/backend_factory.cpp
+@@ -23,10 +23,12 @@
+ #include <executorch/extension/llm/runner/constants.h>
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+ #include <string>
++#include <string_view>
+ #include <system_error>
+ #include <vector>
+ #endif
+@@ -288,6 +290,17 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
+   }
+   options.dequantize_weight_only_for_testing =
+       config.native_dequantize_weight_only_for_testing;
++  if (config.use_dflash && options.device == ptn::GgmlDevice::Gpu) {
++    options.xe2_draft_f16 =
++        !std::getenv("MUSE_INTEL_DISABLE_DRAFT_FP16");
++    options.xe2_cache_draft_graphs =
++        !std::getenv("MUSE_INTEL_DISABLE_DRAFT_GRAPH_CACHE");
++  }
++  const bool windowed_kv = options.device == ptn::GgmlDevice::Gpu &&
++      !std::getenv("MUSE_INTEL_DISABLE_WINDOWED_KV");
++  const char* stats = std::getenv("MUSE_INTEL_KV_STATS");
++  options.print_memory =
++      windowed_kv && stats && std::string_view(stats) == "1";
+   ptn::NativeExecutorConfig target{
+       .model_path = config.model_path,
+       .make_host =
+@@ -309,7 +322,14 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
+                config.native_f32_attention_kv_for_testing},
+       .layer_storage = std::move(layer_storage),
+       .kv_quant_impl = config.kv_quant_impl,
+-      .offgraph_initial_capacity = config.offgraph_initial_capacity};
++      .offgraph_initial_capacity = config.offgraph_initial_capacity,
++      .device_argmax = options.device != ptn::GgmlDevice::Cpu &&
++          !std::getenv("MUSE_INTEL_DISABLE_GREEDY_REDUCTION")};
++  target.share_batch_prefix = config.native_share_batch_prefix;
++  if (windowed_kv) {
++    // Keep four full Glimmer draft blocks beyond the attention window.
++    target.window_rewind = 64;
++  }
+   if (vision) {
+     target.prepared_prefill = vision->provider(target.execution_policy);
+     target.prepare_decoder_embeddings = true;
+diff --git a/examples/models/muse-glimmer/runtime/backend_factory.h b/examples/models/muse-glimmer/runtime/backend_factory.h
+index ce50c1b..4e2633c 100644
+--- a/examples/models/muse-glimmer/runtime/backend_factory.h
++++ b/examples/models/muse-glimmer/runtime/backend_factory.h
+@@ -62,6 +62,7 @@ struct MuseGlimmerBackendConfig {
+   std::string native_backend_dir;
+   std::optional<int> offgraph_initial_capacity;
+   std::string native_vision_path;
++  bool native_share_batch_prefix = false;
+ };
+
+ struct MuseGlimmerBackend {
+diff --git a/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp b/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
+index 04811eb..db30421 100644
+--- a/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
++++ b/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
+@@ -12,13 +12,16 @@
+ #endif
+ #include <pytorch/tokenizers/hf_tokenizer.h>
+ #include <algorithm>
++#include <charconv>
+ #include <chrono>
++#include <cstdlib>
+ #include <initializer_list>
+ #include <limits>
+ #include <mutex>
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <utility>
+
+ DEFINE_string(pte, "", "Muse Glimmer off-graph program");
+@@ -320,6 +323,9 @@ create_muse_glimmer_batching_runtime(
+   backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
+   backend.dflash_stats = FLAGS_dflash_stats;
+   backend.native_device = FLAGS_native_device;
++  const auto* share = std::getenv("MUSE_INTEL_SHARE_BATCH_PREFIX");
++  backend.native_share_batch_prefix = backend.backend == "native" &&
++      backend.native_device == "gpu" && share && std::string_view(share) == "1";
+   backend.native_kv_dtype = FLAGS_native_kv_dtype;
+   backend.native_vision_path = FLAGS_native_vision_ptn;
+   backend.kv_storage = kv_storage;
+@@ -370,8 +376,25 @@ create_muse_glimmer_batching_runtime(
+   const size_t budget =
+       std::max(width, static_cast<size_t>(FLAGS_max_decode_sequences) + 1);
+   const size_t decodes = FLAGS_max_decode_sequences;
+-  auto scheduler =
+-      batching::DecodeFirstScheduler::create(budget, decodes, budget - decodes);
++  size_t consecutive_chunks = 1;
++  if (backend.backend == "native" && backend.native_device == "gpu") {
++    if (const char* value = std::getenv("MUSE_INTEL_PREFILL_CHUNKS")) {
++      const std::string_view text(value);
++      const auto* end = value + text.size();
++      const auto parsed = std::from_chars(value, end, consecutive_chunks);
++      if (parsed.ec != std::errc{} || parsed.ptr != end ||
++          consecutive_chunks < 1 || consecutive_chunks > 64) {
++        throw std::invalid_argument(
++            "MUSE_INTEL_PREFILL_CHUNKS must be between 1 and 64");
++      }
++    }
++  }
++  auto scheduler = batching::DecodeFirstScheduler::create(
++      budget,
++      decodes,
++      budget - decodes,
++      backend.native_share_batch_prefix && budget == width,
++      consecutive_chunks);
+   if (!scheduler)
+     throw std::runtime_error("invalid scheduler limits");
+   serving.max_context_length = result->backend.preparation->max_context_length;
+diff --git a/extension/llm/batching/decode_first_scheduler.h b/extension/llm/batching/decode_first_scheduler.h
+index 62f4d0b..c87368a 100644
+--- a/extension/llm/batching/decode_first_scheduler.h
++++ b/extension/llm/batching/decode_first_scheduler.h
+@@ -10,11 +10,11 @@
+
+ // Decodes first, up to max_decode_sequences, then spends the rest of
+ // max_batch_tokens on prefill, so prefill never delays a queued decode.
+-// Prefill rotates over sessions taking one chunk each, so a long prompt
+-// cannot monopolise a batch.
++// Prefill rotates after one chunk by default. A caller can let a single
++// full chunk keep its turn for a bounded number of consecutive batches.
+ //
+-// Reads only input.size, input.sid, is_decode and tid from a Task. The rest is
+-// carried through untouched.
++// Reads only input.size, input.sid, is_decode and tid unless the executor
++// opts into shared prefill.
+
+ #include <cassert>
+ #include <cstddef>
+@@ -27,6 +27,7 @@
+ #include <vector>
+
+ #include <executorch/extension/llm/batching/scheduler.h>
++#include <executorch/extension/llm/batching/shared_prefill.h>
+ #include <executorch/extension/llm/batching/types.h>
+ #include <executorch/runtime/platform/compiler.h> // ET_EXPERIMENTAL
+
+@@ -56,9 +57,11 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+   static std::unique_ptr<DecodeFirstScheduler> create(
+       std::size_t max_batch_tokens = 544,
+       std::size_t max_decode_sequences = 32,
+-      std::size_t max_prefill_chunk_size = 256) {
++      std::size_t max_prefill_chunk_size = 256,
++      bool share_batch_prefix = false,
++      std::size_t max_consecutive_chunks = 1) {
+     if (max_batch_tokens == 0 || max_decode_sequences == 0 ||
+-        max_prefill_chunk_size == 0) {
++        max_prefill_chunk_size == 0 || max_consecutive_chunks == 0) {
+       return nullptr;
+     }
+     if (max_decode_sequences >= max_batch_tokens) {
+@@ -69,7 +72,11 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+       return nullptr;
+     }
+     return std::unique_ptr<DecodeFirstScheduler>(new DecodeFirstScheduler(
+-        max_batch_tokens, max_decode_sequences, max_prefill_chunk_size));
++        max_batch_tokens,
++        max_decode_sequences,
++        max_prefill_chunk_size,
++        share_batch_prefix,
++        max_consecutive_chunks));
+   }
+
+   // Rejects an empty task, a decode wider than one token, an oversized chunk,
+@@ -117,12 +124,18 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+     while (spent < max_batch_tokens_ &&
+            take_prefill_pass_(taken, spent, decoding)) {
+     }
++    if (max_consecutive_chunks_ > 1) {
++      next_prefill_turn_(taken, decoding.size());
++    }
+     return taken;
+   }
+
+   std::vector<Task> cancel(SessionId sid) override {
+     std::vector<Task> dropped;
+     std::lock_guard<std::mutex> g(mutex_);
++    if (sid == previous_sid_) {
++      consecutive_chunks_ = 0;
++    }
+
+     auto prefills = prefill_by_session_.find(sid);
+     if (prefills != prefill_by_session_.end()) {
+@@ -158,10 +171,11 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+     decode_queue_.clear();
+     prefill_by_session_.clear();
+     prefill_rotation_.clear();
++    consecutive_chunks_ = 0;
+     return dropped;
+   }
+
+-  // The whole budget one batch may spend, in tokens.
++  // The whole budget one batch may spend, in physical tokens.
+   std::size_t max_batch_tokens() const {
+     return max_batch_tokens_;
+   }
+@@ -178,10 +192,14 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+   DecodeFirstScheduler(
+       std::size_t max_batch_tokens,
+       std::size_t max_decode_sequences,
+-      std::size_t max_prefill_chunk_size)
++      std::size_t max_prefill_chunk_size,
++      bool share_batch_prefix,
++      std::size_t max_consecutive_chunks)
+       : max_batch_tokens_(max_batch_tokens),
+         max_decode_sequences_(max_decode_sequences),
+-        max_prefill_chunk_size_(max_prefill_chunk_size) {}
++        max_prefill_chunk_size_(max_prefill_chunk_size),
++        share_batch_prefix_(share_batch_prefix),
++        max_consecutive_chunks_(max_consecutive_chunks) {}
+
+   // Caller holds mutex_.
+   bool admissible_(const Task& t) const {
+@@ -320,7 +338,11 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+       const std::size_t n = dq.front()->input.size;
+       // The loop condition keeps spent below the budget, so the remaining room
+       // is positive.
+-      if (n > max_batch_tokens_ - spent) {
++      const bool extra = n > max_batch_tokens_ - spent;
++      if (extra &&
++          (!share_batch_prefix_ || !decoding.empty() || taken.empty() ||
++           taken.size() >= max_decode_sequences_ ||
++           !SharedPrefill::fits(taken, *dq.front(), max_batch_tokens_))) {
+         // Pass the turn on rather than stop, since a smaller chunk behind this
+         // one may still fit.
+         deferred.push_back(sid);
+@@ -331,7 +353,9 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+       taken.push_back(std::move(*t));
+       dispatch_(tid);
+       dq.pop_front();
+-      spent += n;
++      // At most one extra chunk. Logical rows remain bounded by the
++      // token budget plus one chunk even for identical prompts.
++      spent = extra ? max_batch_tokens_ : spent + n;
+       progress = true;
+       if (dq.empty()) {
+         prefill_by_session_.erase(it);
+@@ -352,10 +376,36 @@ class ET_EXPERIMENTAL DecodeFirstScheduler : public Scheduler {
+     return progress;
+   }
+
++  // A lone full prefill chunk with work left has just moved to the back.
++  // Move it once, after packing this batch, so the next batch still begins
++  // by taking all queued decodes. Partial and shared batches rotate normally.
++  void next_prefill_turn_(const std::vector<Task>& taken, std::size_t decodes) {
++    if (taken.size() != decodes + 1 ||
++        taken.back().input.size != max_prefill_chunk_size_ ||
++        prefill_rotation_.empty() ||
++        prefill_rotation_.back() != taken.back().input.sid) {
++      consecutive_chunks_ = 0;
++      return;
++    }
++    const auto sid = taken.back().input.sid;
++    consecutive_chunks_ = sid == previous_sid_ ? consecutive_chunks_ + 1 : 1;
++    previous_sid_ = sid;
++    if (consecutive_chunks_ == max_consecutive_chunks_) {
++      consecutive_chunks_ = 0;
++      return;
++    }
++    prefill_rotation_.pop_back();
++    prefill_rotation_.push_front(sid);
++  }
++
+   mutable std::mutex mutex_;
+   std::size_t max_batch_tokens_;
+   std::size_t max_decode_sequences_;
+   std::size_t max_prefill_chunk_size_;
++  bool share_batch_prefix_;
++  std::size_t max_consecutive_chunks_;
++  std::size_t consecutive_chunks_ = 0;
++  SessionId previous_sid_ = 0;
+
+   TaskQueue decode_queue_;
+
+diff --git a/extension/llm/batching/runner.cpp b/extension/llm/batching/runner.cpp
+index c999102..471f4b1 100644
+--- a/extension/llm/batching/runner.cpp
++++ b/extension/llm/batching/runner.cpp
+@@ -14,6 +14,8 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <exception>
+ #include <iterator>
+ #include <limits>
+@@ -799,16 +801,42 @@ void RunnerImpl::run_() {
+     lifecycle_.store(Lifecycle::Stopping, std::memory_order_release);
+   }
+
++  // On the Intel GPU an extra decode step at the start of a burst is more
++  // expensive than a short wait for the other sessions. The launcher opts
++  // in for concurrent GPU serving. Never wait between active decode steps.
++  const char* batch_wait = std::getenv("MUSE_INTEL_BATCH_WAIT");
++  const bool coalesce = batch_wait && std::strcmp(batch_wait, "1") == 0;
++  bool idle = true;
+   bool idle_maintenance_enabled = true;
+   while (is_running_()) {
+     if (process_pending_commands_()) {
+       idle_maintenance_enabled = true;
+     }
++    if (coalesce && idle && scheduler_->has_work()) {
++      // Open, clone and start commands require an acknowledgement from this
++      // thread. Keep processing them while waiting for the first batch.
++      const auto deadline =
++          MetricsClock::now() + std::chrono::milliseconds(2);
++      while (is_running_() && MetricsClock::now() < deadline) {
++        std::unique_lock<std::mutex> lock(control_mutex_);
++        if (!engine_cv_.wait_until(lock, deadline, [this] {
++              return !inbox_.empty() || !is_running_();
++            })) {
++          break;
++        }
++        lock.unlock();
++        if (process_pending_commands_()) {
++          idle_maintenance_enabled = true;
++        }
++      }
++    }
+     reap_cancelled_();
+     if (execute_one_batch_()) {
++      idle = false;
+       idle_maintenance_enabled = true;
+       continue; // more work may be ready
+     }
++    idle = true;
+     bool idle_now = false;
+     {
+       std::lock_guard<std::mutex> lock(control_mutex_);
+diff --git a/extension/llm/batching/shared_prefill.h b/extension/llm/batching/shared_prefill.h
+new file mode 100644
+index 0000000..d791c1d
+--- /dev/null
++++ b/extension/llm/batching/shared_prefill.h
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <limits>
++#include <variant>
++#include <vector>
++
++#include <executorch/extension/llm/batching/types.h>
++
++namespace executorch::extension::llm::batching {
++
++// Share only a complete, fresh batch of text prompts. Keep at least the
++// final token private so each request retains its own logit row.
++struct SharedPrefill {
++  static constexpr int kMinPrefix = 64;
++  int common = 0;
++  std::vector<int> bounds;
++
++  template <class InputAt>
++  static SharedPrefill plan(size_t count, size_t budget, InputAt input) {
++    if (count < 2 || count > 64 || budget <= kMinPrefix) {
++      return {};
++    }
++    SharedPrefill out;
++    const std::vector<Token>* first = nullptr;
++    int total = 0;
++    for (size_t i = 0; i < count; ++i) {
++      const Input& x = input(i);
++      const auto* tokens = std::get_if<TokenInputPtr>(&x.payload);
++      if (x.position != 0 || x.offset != 0 || !x.produce_output || !tokens ||
++          !*tokens || x.size != (*tokens)->size() || x.size <= kMinPrefix ||
++          x.size > budget ||
++          x.size > static_cast<size_t>(std::numeric_limits<int>::max() - total)) {
++        return {};
++      }
++      for (size_t j = 0; j < i; ++j) {
++        if (input(j).sid == x.sid) {
++          return {};
++        }
++      }
++      out.bounds.push_back(total);
++      const int n = static_cast<int>(x.size);
++      total += n;
++      if (!first) {
++        first = tokens->get();
++        out.common = n - 1;
++        continue;
++      }
++      const auto end = first->begin() + std::min(out.common, n - 1);
++      out.common = static_cast<int>(
++          std::mismatch(first->begin(), end, (*tokens)->begin()).first -
++          first->begin());
++      if (out.common < kMinPrefix || total - i * out.common > budget) {
++        return {};
++      }
++    }
++    out.bounds.push_back(total);
++    return out;
++  }
++
++  static bool fits(
++      const std::vector<Task>& taken,
++      const Task& next,
++      size_t budget) {
++    return plan(taken.size() + 1, budget, [&](size_t i) -> const Input& {
++      return i < taken.size() ? taken[i].input : next.input;
++    }).common != 0;
++  }
++
++  // SessionTable has checked the inputs and laid their rows out in order.
++  template <class T>
++  void compact(std::vector<T>& rows) const {
++    int dst = bounds[1];
++    for (size_t i = 1; i + 1 < bounds.size(); ++i) {
++      const int begin = bounds[i] + common;
++      std::move(
++          rows.begin() + begin,
++          rows.begin() + bounds[i + 1],
++          rows.begin() + dst);
++      dst += bounds[i + 1] - begin;
++    }
++    rows.resize(dst);
++  }
++
++  // Restore the drafter's logical row order in the existing tap buffer.
++  // EngineHost only permits disjoint copies, even within the same buffer.
++  template <class Copy>
++  void expand(Copy copy) const {
++    for (int i = static_cast<int>(bounds.size()) - 2; i > 0; --i) {
++      const int shift = i * common;
++      int end = bounds[i + 1];
++      while (end > bounds[i] + common) {
++        const int n = std::min(shift, end - bounds[i] - common);
++        end -= n;
++        copy(end - shift, n, end);
++      }
++      copy(0, common, bounds[i]);
++    }
++  }
++};
++
++} // namespace executorch::extension::llm::batching
+diff --git a/extension/llm/batching/speculative/speculative.h b/extension/llm/batching/speculative/speculative.h
+index b5c562d..23a4953 100644
+--- a/extension/llm/batching/speculative/speculative.h
++++ b/extension/llm/batching/speculative/speculative.h
+@@ -92,6 +92,8 @@ struct ET_EXPERIMENTAL VerifyResult {
+   // device memory, as BatchOutput::refused. The wrapper retries such a group
+   // plain, so only tests read it outside the wrapper.
+   bool refused = false;
++  // Optional first maximum per row instead of logits. Empty for sampling.
++  std::vector<int32_t> greedy_tokens;
+ };
+
+ class ET_EXPERIMENTAL SpeculativeTarget {
+diff --git a/extension/llm/batching/speculative/speculative_executor.cpp b/extension/llm/batching/speculative/speculative_executor.cpp
+index e2be013..f8102c1 100644
+--- a/extension/llm/batching/speculative/speculative_executor.cpp
++++ b/extension/llm/batching/speculative/speculative_executor.cpp
+@@ -789,13 +789,26 @@ class SpeculativeExecutor final : public Executor {
+       const VerifyOwner& owner = owners[j];
+       const size_t first = result.first_row[j];
+       const size_t n = owner.proposals.size();
+-      const size_t logit_rows = vocab_ == 0 ? 0 : result.logits.size() / vocab_;
++      const bool reduced = !result.greedy_tokens.empty();
++      const bool argmax = greedy(sessions_.at(owner.sid));
++      if (reduced && !argmax) {
++        return false;
++      }
++      const size_t logit_rows = reduced
++          ? result.greedy_tokens.size()
++          : (vocab_ == 0 ? 0 : result.logits.size() / vocab_);
+       if (first >= logit_rows || n >= logit_rows - first) {
+         return false;
+       }
+-      const bool argmax = greedy(sessions_.at(owner.sid));
+       // Row k predicts the token at frontier + 1 + k.
+       const auto draw = [&](size_t k) -> std::optional<Token> {
++        if (reduced) {
++          const int32_t token = result.greedy_tokens[first + k];
++          if (token < 0 || static_cast<size_t>(token) >= vocab_) {
++            return std::nullopt;
++          }
++          return static_cast<Token>(token);
++        }
+         float* logits = result.logits.data() + (first + k) * vocab_;
+         if (argmax) {
+           return static_cast<Token>(
+diff --git a/extension/llm/batching/targets.bzl b/extension/llm/batching/targets.bzl
+index b0aa460..a7954fd 100644
+--- a/extension/llm/batching/targets.bzl
++++ b/extension/llm/batching/targets.bzl
+@@ -22,6 +22,7 @@ def define_common_targets():
+             "prefix_cache_retention.h",
+             "runner.h",
+             "scheduler.h",
++            "shared_prefill.h",
+             "types.h",
+         ],
+         visibility = ["PUBLIC"],
+diff --git a/extension/llm/cache/cache.h b/extension/llm/cache/cache.h
+index 2ab1a88..473d8ba 100644
+--- a/extension/llm/cache/cache.h
++++ b/extension/llm/cache/cache.h
+@@ -147,6 +147,17 @@ class ET_EXPERIMENTAL BatchControl : public CacheControl {
+   virtual int pos(int32_t seq_id) const = 0;
+ };
+
++// Optional batch feature. The first 'common' cells are shared by all
++// participating sequences. Each must also have a private suffix.
++class ET_EXPERIMENTAL SharedBatchControl {
++ public:
++  static constexpr const char* kFaceName = "et.cache.SharedBatchControl";
++  virtual ~SharedBatchControl() = default;
++  virtual bool declare_shared_step(
++      const std::vector<int32_t>& seq_ids,
++      int common) = 0;
++};
++
+ // Per-layer cache kind and its parameters.
+ struct ET_EXPERIMENTAL LayerPolicy {
+   enum class Kind : int {
+@@ -276,6 +287,10 @@ struct ET_EXPERIMENTAL CacheConfig {
+   // layers.
+   std::vector<KVStorage> layer_storage;
+   KVQuantImpl kv_quant_impl = KVQuantImpl::Auto;
++  // Opt into bounded window rows on cell caches. Retain this many previous
++  // positions for rollback in addition to the attention window. Unset keeps
++  // all cells addressable. Requires max_write and max_seqs.
++  std::optional<int> window_rewind;
+
+   KVStorage storage_for(size_t layer) const {
+     return layer_storage.empty() ? KVStorage::FP32 : layer_storage.at(layer);
+@@ -326,7 +341,9 @@ ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
+   // byte layer clamps it.
+   return cfg.capacity > 0 && cfg.initial_capacity >= 0 &&
+       (!cfg.max_write || *cfg.max_write > 0) &&
+-      (!cfg.max_seqs || *cfg.max_seqs > 0);
++      (!cfg.max_seqs || *cfg.max_seqs > 0) &&
++      (!cfg.window_rewind ||
++       (*cfg.window_rewind >= 0 && cfg.max_write && cfg.max_seqs));
+ }
+
+ ET_EXPERIMENTAL inline bool valid(
+diff --git a/extension/llm/cache/cell_cache.cpp b/extension/llm/cache/cell_cache.cpp
+index 3cc5ffd..ba8223f 100644
+--- a/extension/llm/cache/cell_cache.cpp
++++ b/extension/llm/cache/cell_cache.cpp
+@@ -16,6 +16,25 @@ namespace extension {
+ namespace llm {
+ namespace cache {
+
++std::vector<int32_t> CellStep::visible_rows(int first, int last, int tile) const {
++  assert(first >= 0 && tile > 0);
++  std::vector<int32_t> rows;
++  const int count = static_cast<int>(key_positions.size());
++  for (int start = 0; start < count; start += tile) {
++    const size_t base = rows.size();
++    const int stop = std::min(start + tile, count);
++    for (int j = start; j < stop; ++j) {
++      if (key_positions[j] >= first && key_positions[j] <= last) {
++        if (rows.size() == base) {
++          rows.resize(base + tile, -1);
++        }
++        rows[base + j - start] = j;
++      }
++    }
++  }
++  return rows;
++}
++
+ CellCache::CellCache(const CacheGeometry& geometry, const CacheConfig& cfg)
+     : capacity_(cfg.capacity),
+       dflash_block_size_(geometry.dflash_block_size),
+@@ -28,6 +47,29 @@ CellCache::CellCache(const CacheGeometry& geometry, const CacheConfig& cfg)
+     windows_.push_back(
+         layer.policy.kind == LayerPolicy::Kind::Ring ? layer.policy.window : 0);
+   }
++  if (cfg.window_rewind && !windows_.empty()) {
++    const auto [smallest, largest] =
++        std::minmax_element(windows_.begin(), windows_.end());
++    const int seqs = std::min(kMaxSeqs, *cfg.max_seqs);
++    const int64_t history =
++        static_cast<int64_t>(*largest) - 1 + *cfg.window_rewind;
++    // Keep all keys the *first* query can read, then place the entire batch.
++    // The write budget is shared, even when several owners advance at once.
++    const int64_t slots = history * seqs + *cfg.max_write;
++    if (*largest > 0 && slots < capacity_) {
++      window_rows_ = WindowRows{
++          static_cast<int>(slots),
++          *cfg.max_write,
++          seqs,
++          static_cast<int>(history),
++          *cfg.window_rewind,
++          *smallest == 0,
++          {},
++          {}};
++      window_rows_->logical.reserve(slots);
++      window_rows_->writes.reserve(*cfg.max_write);
++    }
++  }
+ }
+
+ // -- CacheControl ------------------------------------------------------------
+@@ -45,14 +87,23 @@ void CellCache::clear() {
+   reserved_ = 0;
+   declared_ = false;
+   step_seq_ids_.clear();
++  shared_ = 0;
++  shared_owners_ = 0;
+   step_pos_.clear();
++  if (window_rows_) {
++    window_rows_->logical.clear();
++    window_rows_->writes.clear();
++  }
+   invalidate_steps();
+ }
+
+ // -- BatchControl ------------------------------------------------------------
+
+ bool CellCache::declare_step(const std::vector<int32_t>& seq_ids) {
+-  if (seq_ids.empty() || !has_room(static_cast<int>(seq_ids.size()))) {
++  if (seq_ids.empty() ||
++      (window_rows_ &&
++       seq_ids.size() > static_cast<size_t>(window_rows_->max_write)) ||
++      !has_room(static_cast<int>(seq_ids.size()))) {
+     return false;
+   }
+   for (int32_t seq_id : seq_ids) {
+@@ -77,21 +128,52 @@ bool CellCache::declare_step(const std::vector<int32_t>& seq_ids) {
+     }
+   }
+   step_seq_ids_ = seq_ids;
++  shared_ = 0;
++  shared_owners_ = 0;
+   declared_ = true;
+   invalidate_steps();
+   return true;
+ }
+
++bool CellCache::declare_shared_step(
++    const std::vector<int32_t>& seq_ids,
++    int shared) {
++  if (dflash_block_size_ || shared < 1 ||
++      static_cast<size_t>(shared) >= seq_ids.size()) {
++    return false;
++  }
++  uint64_t owners = 0;
++  for (size_t i = 0; i < seq_ids.size(); ++i) {
++    const auto s = seq_ids[i];
++    if (!valid_seq(s) || !live(s) || pos(s) != 0) {
++      return false;
++    }
++    if (!i || s != seq_ids[i - 1]) {
++      if ((owners & bit(s)) || (i && i <= static_cast<size_t>(shared))) {
++        return false;
++      }
++      owners |= bit(s);
++    }
++  }
++  if (owners == bit(seq_ids.front()) || !declare_step(seq_ids)) {
++    return false;
++  }
++  shared_ = shared;
++  shared_owners_ = owners;
++  return true;
++}
++
+ bool CellCache::live(int32_t seq_id) const {
+   return (reserved_ & bit(seq_id)) != 0;
+ }
+
+ std::optional<int> CellCache::max_seqs() const {
+-  return kMaxSeqs;
++  return window_rows_ ? window_rows_->max_seqs : kMaxSeqs;
+ }
+
+ std::optional<int32_t> CellCache::seq_new() {
+-  for (int32_t seq_id = 0; seq_id < kMaxSeqs; ++seq_id) {
++  const int limit = *max_seqs();
++  for (int32_t seq_id = 0; seq_id < limit; ++seq_id) {
+     if (!live(seq_id)) {
+       reserved_ |= bit(seq_id);
+       return seq_id;
+@@ -103,7 +185,8 @@ std::optional<int32_t> CellCache::seq_new() {
+ std::optional<int32_t> CellCache::seq_clone(
+     int32_t src,
+     std::optional<int> upto) {
+-  if (!valid_seq(src) || info_[src].count == 0) {
++  if (!valid_seq(src) || info_[src].count == 0 ||
++      (upto && *upto != 0 && *upto < info_[src].min_rewind)) {
+     return std::nullopt;
+   }
+   const std::optional<int32_t> dst = seq_new();
+@@ -117,6 +200,9 @@ std::optional<int32_t> CellCache::seq_clone(
+     }
+   }
+   rescan(*dst);
++  if (info_[*dst].count > 0) {
++    info_[*dst].min_rewind = info_[src].min_rewind;
++  }
+   invalidate_steps();
+   return dst;
+ }
+@@ -133,7 +219,8 @@ bool CellCache::seq_rm(int32_t seq_id) {
+
+ bool CellCache::rewind(int32_t seq_id, int position) {
+   if (!valid_seq(seq_id) || !live(seq_id) || position < 0 ||
+-      position > pos(seq_id)) {
++      position > pos(seq_id) ||
++      (position != 0 && position < info_[seq_id].min_rewind)) {
+     return false;
+   }
+   drop_from(seq_id, position);
+@@ -142,6 +229,16 @@ bool CellCache::rewind(int32_t seq_id, int position) {
+ }
+
+ void CellCache::drop_from(int32_t seq_id, int from) {
++  if (window_rows_ && window_rows_->max_seqs == 1) {
++    // A single owner appends at the lowest free cell and only drops suffixes.
++    // In particular, a draft block rollback need not rescan the whole prefix.
++    std::fill(pos_.begin() + from, pos_.begin() + used_end_, -1);
++    std::fill(owners_.begin() + from, owners_.begin() + used_end_, 0);
++    used_count_ = used_end_ = from;
++    auto& info = info_[seq_id];
++    info = {from, from - 1, from ? info.min_rewind : 0};
++    return;
++  }
+   const uint64_t b = bit(seq_id);
+   for (int i = 0; i < used_end_; ++i) {
+     if ((owners_[i] & b) && pos_[i] >= from) {
+@@ -174,6 +271,22 @@ int CellCache::used_end() const {
+   return used_end_;
+ }
+
++int CellCache::read_rows() const {
++  if (!window_rows_) {
++    return used_end_;
++  }
++  const int local = window_read_rows();
++  return window_rows_->has_flat ? std::max(local, used_end_) : local;
++}
++
++int CellCache::window_read_rows() const {
++  return window_rows_ ? static_cast<int>(window_rows_->logical.size()) : 0;
++}
++
++int CellCache::window_capacity() const {
++  return window_rows_ ? window_rows_->capacity : 0;
++}
++
+ // -- CellStepper -------------------------------------------------------------
+
+ const CellStep*
+@@ -224,7 +337,7 @@ void CellCache::abandon_step() {
+     it->second = std::min(it->second, step_pos_[i]);
+   }
+   for (const auto& [seq_id, start] : starts) {
+-    drop_from(seq_id, start);
++    drop_from(seq_id, shared_ ? 0 : start);
+   }
+   invalidate_steps();
+ }
+@@ -243,6 +356,9 @@ bool CellCache::continues(const int32_t* positions, int length) const {
+   std::array<int32_t, kMaxSeqs> next{};
+   for (int s = 0; s < kMaxSeqs; ++s) {
+     next[s] = info_[s].max_pos + 1;
++    if (shared_ && (shared_owners_ & bit(s)) && s != step_seq_ids_.front()) {
++      next[s] = shared_;
++    }
+   }
+   for (int i = 0; i < length; ++i) {
+     const int32_t seq_id = step_seq_ids_[i];
+@@ -277,6 +393,9 @@ void CellCache::rescan(int32_t seq_id) {
+       ++info.count;
+     }
+   }
++  if (info.count > 0) {
++    info.min_rewind = info_[seq_id].min_rewind;
++  }
+   info_[seq_id] = info;
+ }
+
+@@ -295,7 +414,7 @@ bool CellCache::place() {
+   cells_.resize(length);
+   // A free cell leaves every cell below it occupied, so the next scan resumes
+   // past it.
+-  int from = 0;
++  int from = used_count_ == used_end_ ? used_end_ : 0;
+   for (int i = 0; i < length; ++i) {
+     const int cell = lowest_free(from);
+     if (cell < 0) {
+@@ -304,12 +423,68 @@ bool CellCache::place() {
+     cells_[i] = cell;
+     from = cell + 1;
+   }
++  if (window_rows_) {
++    place_window_rows(*window_rows_);
++  }
+   for (int i = 0; i < length; ++i) {
+     claim(cells_[i], step_pos_[i], step_seq_ids_[i]);
+   }
++  if (shared_) {
++    for (int i = 0; i < shared_; ++i) {
++      owners_[cells_[i]] = shared_owners_;
++    }
++    for (int s = 0; s < kMaxSeqs; ++s) {
++      if (s != step_seq_ids_.front() && (shared_owners_ & bit(s))) {
++        info_[s].count += shared_;
++      }
++    }
++  }
+   return true;
+ }
+
++void CellCache::place_window_rows(WindowRows& rows) {
++  for (int s = 0; s < rows.max_seqs; ++s) {
++    if (pos(s) > rows.history) {
++      info_[s].min_rewind =
++          std::max(info_[s].min_rewind, pos(s) - rows.rewind);
++    }
++  }
++  // Sweep before claim(): an unowned logical cell can be reused by this very
++  // step. A cloned prefix still needs its row while *any* owner can read it.
++  auto& logical = rows.logical;
++  for (int32_t& cell : logical) {
++    if (cell < 0) {
++      continue;
++    }
++    uint64_t owners = owners_[cell];
++    for (int s = 0; owners; ++s, owners >>= 1) {
++      if ((owners & 1) && pos_[cell] >= pos(s) - rows.history) {
++        break;
++      }
++    }
++    if (!owners) {
++      cell = -1;
++    }
++  }
++  while (!logical.empty() && logical.back() < 0) {
++    logical.pop_back();
++  }
++  rows.writes.clear();
++  size_t next = 0;
++  for (const int32_t cell : cells_) {
++    while (next < logical.size() && logical[next] >= 0) {
++      ++next;
++    }
++    if (next == logical.size()) {
++      assert(next < static_cast<size_t>(rows.capacity));
++      logical.push_back(cell);
++    } else {
++      logical[next] = cell;
++    }
++    rows.writes.push_back(static_cast<int32_t>(next++));
++  }
++}
++
+ const CellStep& CellCache::step_for(int window) {
+   auto it = steps_.find(window);
+   if (it != steps_.end()) {
+@@ -317,8 +492,29 @@ const CellStep& CellCache::step_for(int window) {
+   }
+   CellStep step;
+   step.length = static_cast<int>(cells_.size());
+-  step.read_len = used_end_;
+-  step.cells = cells_;
++  const WindowRows* rows = window && window_rows_ ? &*window_rows_ : nullptr;
++  step.read_len = rows ? static_cast<int>(rows->logical.size()) : used_end_;
++  step.cells = rows ? rows->writes : cells_;
++  if (allow_causal_prefix_ && window == 0 && !dflash_block_size_ &&
++      window_rows_ && window_rows_->max_seqs == 1) {
++    // With one owner there are no holes or forks, so logical cell == position.
++    step.causal_prefix = true;
++    return steps_.emplace(window, std::move(step)).first->second;
++  }
++  if (allow_key_positions_ && window_rows_ && !dflash_block_size_ &&
++      step.length > 16 &&
++      std::all_of(step_seq_ids_.begin(), step_seq_ids_.end(), [&](int32_t id) {
++        return id == step_seq_ids_.front();
++      })) {
++    const uint64_t owner = bit(step_seq_ids_.front());
++    step.key_positions.resize(step.read_len);
++    for (int slot = 0; slot < step.read_len; ++slot) {
++      const int cell = rows ? rows->logical[slot] : slot;
++      step.key_positions[slot] =
++          cell >= 0 && (owners_[cell] & owner) ? pos_[cell] : -1;
++    }
++    return steps_.emplace(window, std::move(step)).first->second;
++  }
+   if (dflash_block_size_) {
+     const int queries = std::max(1, *dflash_block_size_);
+     for (int begin = 0; begin < step.length;) {
+@@ -332,37 +528,48 @@ const CellStep& CellCache::step_for(int window) {
+       begin = end;
+     }
+   }
+-  if (dflash_block_size_ && query_rows_only_) {
+-    step.query_rows_only = true;
+-    step.mask_bits.resize(step.query_rows.size() * used_end_);
+-    for (size_t i = 0; i < step.query_rows.size(); ++i) {
+-      build_mask_row(
+-          window,
+-          step.query_rows[i],
+-          step.mask_bits.data() + i * static_cast<size_t>(used_end_));
++  step.query_rows_only = dflash_block_size_ && query_rows_only_;
++  const size_t queries =
++      step.query_rows_only ? step.query_rows.size() : cells_.size();
++  step.mask_bits.resize(queries * step.read_len);
++  std::array<const uint8_t*, kMaxSeqs> previous{};
++  for (size_t i = 0; i < queries; ++i) {
++    auto* row = step.mask_bits.data() + i * step.read_len;
++    if (window_rows_ && window == 0 && !dflash_block_size_) {
++      // Global attention never drops an older key. continues() guarantees
++      // consecutive positions within each owner, even in an interleaved
++      // batch. Only this query's new cell changes the previous mask.
++      auto& last = previous[step_seq_ids_[i]];
++      if (last) {
++        std::copy_n(last, step.read_len, row);
++        row[step.cells[i]] = 1;
++        last = row;
++        continue;
++      }
++      last = row;
+     }
+-  } else {
+-    step.mask_bits = build_mask(window);
++    build_mask_row(
++        window,
++        step.query_rows_only ? step.query_rows[i] : static_cast<int>(i),
++        row,
++        rows);
+   }
+   return steps_.emplace(window, std::move(step)).first->second;
+ }
+
+-std::vector<uint8_t> CellCache::build_mask(int window) const {
+-  const int length = static_cast<int>(cells_.size());
+-  std::vector<uint8_t> bits(
+-      static_cast<size_t>(length) * static_cast<size_t>(used_end_), 0);
+-  for (int i = 0; i < length; ++i) {
+-    build_mask_row(window, i, bits.data() + static_cast<size_t>(i) * used_end_);
+-  }
+-  return bits;
+-}
+-
+-void CellCache::build_mask_row(int window, int i, uint8_t* row) const {
++void CellCache::build_mask_row(
++    int window,
++    int i,
++    uint8_t* row,
++    const WindowRows* rows) const {
+   const uint64_t tok_bit = bit(step_seq_ids_[i]);
+   const int32_t tok_pos = step_pos_[i];
+   const int32_t oldest = window > 0 ? tok_pos - window + 1 : 0;
+-  for (int j = 0; j < used_end_; ++j) {
+-    row[j] = static_cast<uint8_t>(
++  const int count = rows ? static_cast<int>(rows->logical.size()) : used_end_;
++  for (int slot = 0; slot < count; ++slot) {
++    const int j = rows ? rows->logical[slot] : slot;
++    row[slot] = static_cast<uint8_t>(
++        j >= 0 &&
+         pos_[j] >= 0 && // occupied: a freed cell holds nothing
+         (owners_[j] & tok_bit) && // one of this query's sequences
+         (dflash_block_size_ || pos_[j] <= tok_pos) && pos_[j] >= oldest &&
+diff --git a/extension/llm/cache/cell_cache.h b/extension/llm/cache/cell_cache.h
+index 4d3aa16..5adca4b 100644
+--- a/extension/llm/cache/cell_cache.h
++++ b/extension/llm/cache/cell_cache.h
+@@ -27,8 +27,8 @@ namespace extension {
+ namespace llm {
+ namespace cache {
+
+-// Integer-only handoff to the byte layer, covering the whole forward: a cell
+-// means the same token in every layer's pool.
++// Integer-only handoff to the byte layer. Cells and masks use the same
++// physical row order within each window policy.
+ struct ET_EXPERIMENTAL CellStep {
+   int length;
+   int read_len; // the window is cells [0, read_len)
+@@ -41,6 +41,15 @@ struct ET_EXPERIMENTAL CellStep {
+   // masking token query_rows[i]. Set under DFlash by a cache that asked for
+   // it (CellCache::mask_query_rows_only); otherwise every token has a row.
+   bool query_rows_only = false;
++  // A dense causal step can omit mask_bits. Query i reads [0, cells[i]].
++  bool causal_prefix = false;
++  // For a single request in a bounded prompt step, only the logical
++  // positions of that owner's keys are needed. Unreadable rows hold -1.
++  std::vector<int32_t> key_positions;
++
++  // Keep physical order within each tile for attention kernels that reduce
++  // a tile at a time. Return -1 at masked columns and omit empty tiles.
++  std::vector<int32_t> visible_rows(int first, int last, int tile) const;
+ };
+
+ // Backend face of the cell layout. The step's first layer places its tokens and
+@@ -64,6 +73,7 @@ class ET_EXPERIMENTAL CellStepper {
+
+ class ET_EXPERIMENTAL CellCache : public Cache,
+                                   public BatchControl,
++                                  public SharedBatchControl,
+                                   public CellStepper {
+  public:
+   // One bit per sequence in the owner bitset.
+@@ -81,19 +91,27 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+   // -- BatchControl ------------------------------------------------------
+
+   bool declare_step(const std::vector<int32_t>& seq_ids) override;
++  bool declare_shared_step(
++      const std::vector<int32_t>& seq_ids,
++      int shared) override;
+   // kMaxSeqs: one bit each in the owner bitset.
+   std::optional<int> max_seqs() const override;
+   std::optional<int32_t> seq_new() override;
+   std::optional<int32_t> seq_clone(int32_t src, std::optional<int> upto)
+       override;
+   bool seq_rm(int32_t seq_id) override;
+-  // Always succeeds for a live sequence: a windowed layer here narrows the
+-  // mask over cells that are still present, so no position is unrecoverable.
++  // A bounded window can refuse a rewind into evicted history.
+   bool rewind(int32_t seq_id, int position) override;
+   int pos(int32_t seq_id) const override;
+
+   int free_cells() const;
+   int used_end() const;
++  // Largest physical read extent across all layer policies in this step.
++  int read_rows() const;
++  // Physical prefix of windowed rows after placement, including holes.
++  int window_read_rows() const;
++  // Maximum physical rows for a windowed layer, or zero for an unbounded one.
++  int window_capacity() const;
+
+   // -- CellStepper -------------------------------------------------------
+
+@@ -112,7 +130,7 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+
+  protected:
+   void* face(FaceId id) override {
+-    return expose<BatchControl, CellStepper>(this, id);
++    return expose<BatchControl, SharedBatchControl, CellStepper>(this, id);
+   }
+
+   // Under DFlash, build each step's mask for its query rows alone (see
+@@ -121,12 +139,37 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+     query_rows_only_ = true;
+   }
+
++  // The byte layer can generate a dense causal mask directly in its upload.
++  void allow_causal_prefix() {
++    allow_causal_prefix_ = true;
++  }
++
++  void allow_key_positions() {
++    allow_key_positions_ = true;
++  }
++
+  private:
+   struct SeqInfo {
+     int count = 0;
+     int max_pos = -1;
++    int min_rewind = 0;
+   };
+
++  // All sliding layers share one mapping. A row stays in place until every
++  // owner has advanced beyond the largest window plus the rollback reserve.
++  struct WindowRows {
++    int capacity;
++    int max_write;
++    int max_seqs;
++    int history;
++    int rewind;
++    bool has_flat;
++    std::vector<int32_t> logical; // physical row -> cell, -1 for a hole
++    std::vector<int32_t> writes; // physical row per token in the current step
++  };
++
++  void place_window_rows(WindowRows& rows);
++
+   static uint64_t bit(int32_t seq_id);
+   // Live from the moment seq_new hands the id out until its last slot goes.
+   // The bit alone answers this because a sequence can only take slots under an
+@@ -158,7 +201,7 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+   // Free cells for n more tokens, whoever they belong to.
+   bool has_room(int n) const;
+
+-  // Claim a cell per token, shared by every layer of the forward. False = the
++  // Claim a logical cell per token, shared by every layer. False = the
+   // pool cannot supply them; no cell is claimed until every one is found, so a
+   // refusal leaves the table unchanged.
+   bool place();
+@@ -170,9 +213,11 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+   // Query i attends cell j iff j is occupied, shares a sequence with i, is no
+   // newer than i, and on a windowed layer no older than its window. The step's
+   // cells are already placed, so a query sees itself and its earlier tokens.
+-  std::vector<uint8_t> build_mask(int window) const;
+-  // The mask row of the step's token `i`: `used_end_` bytes at `row`.
+-  void build_mask_row(int window, int i, uint8_t* row) const;
++  void build_mask_row(
++      int window,
++      int i,
++      uint8_t* row,
++      const WindowRows* rows) const;
+
+   int capacity_;
+   const std::optional<int> dflash_block_size_;
+@@ -184,8 +229,11 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+   uint64_t reserved_ = 0; // ids handed out by seq_new
+
+   std::vector<int32_t> step_seq_ids_; // set by declare_step
++  int shared_ = 0;
++  uint64_t shared_owners_ = 0;
+   std::vector<int32_t> step_pos_; // set when the step is placed
+-  std::vector<int32_t> cells_; // the step's placement, shared by every layer
++  std::vector<int32_t> cells_; // the step's logical placement
++  std::optional<WindowRows> window_rows_;
+   std::vector<int> windows_; // per layer; 0 = keeps all history
+   // window -> step, memoized per forward. Node-based is required: a step
+   // handed to one layer must survive another layer's insert.
+@@ -193,6 +241,8 @@ class ET_EXPERIMENTAL CellCache : public Cache,
+   bool declared_ = false;
+   bool placed_ = false;
+   bool query_rows_only_ = false;
++  bool allow_causal_prefix_ = false;
++  bool allow_key_positions_ = false;
+ };
+
+ } // namespace cache

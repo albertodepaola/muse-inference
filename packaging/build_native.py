@@ -156,9 +156,9 @@ def rocm_licenses() -> dict[str, Path]:
     return licenses
 
 
-def rocm_options(toolchain: dict, libzip: Path, snapshot: Path) -> list[str]:
-    """Configure ExecuTorch's native ggml engine with runtime-loaded CPU and HIP backends."""
-    options = [
+def native_options(snapshot: Path) -> list[str]:
+    """Build the .ptn worker with loadable ggml backends and a portable CPU fallback."""
+    return [
         f"-DEXECUTORCH_BUILD_PRESET_FILE={snapshot / 'tools/cmake/preset/linux.cmake'}",
         "-DEXECUTORCH_BUILD_CUDA=OFF",
         "-DEXECUTORCH_BUILD_MLX=OFF",
@@ -169,14 +169,26 @@ def rocm_options(toolchain: dict, libzip: Path, snapshot: Path) -> list[str]:
         "-DGGML_CPU_ALL_VARIANTS=ON",
         "-DGGML_NATIVE=OFF",
         "-DGGML_OPENMP=OFF",
+        # Keep the modules loadable until the wheel bundler rewrites their paths.
+        "-DCMAKE_BUILD_RPATH_USE_ORIGIN=OFF",
+    ]
+
+
+def intel_options(snapshot: Path) -> list[str]:
+    """Use ggml's Vulkan compute backend with the system Vulkan loader and libzip."""
+    return [*native_options(snapshot), "-DGGML_VULKAN=ON"]
+
+
+def rocm_options(toolchain: dict, libzip: Path, snapshot: Path) -> list[str]:
+    """Configure ExecuTorch's native ggml engine with runtime-loaded CPU and HIP backends."""
+    options = [
+        *native_options(snapshot),
         "-DGGML_HIP=ON",
         f"-DGPU_TARGETS={toolchain['targets']}",
         f"-DCMAKE_HIP_COMPILER:FILEPATH={toolchain['clang']}",
         f"-DCMAKE_HIP_FLAGS={toolchain['flags']}",
         f"-Dlibzip_DIR:PATH={libzip}",
         f"-DCMAKE_PREFIX_PATH={libzip.parents[2]};{toolchain['root']}",
-        # Absolute build paths keep the worker and modules loadable once collected.
-        "-DCMAKE_BUILD_RPATH_USE_ORIGIN=OFF",
     ]
     host = os.environ.get("MUSE_INFERENCE_HOST_COMPILER", "")
     if host not in ("", "rocm-clang"):
@@ -197,12 +209,7 @@ def rocm_options(toolchain: dict, libzip: Path, snapshot: Path) -> list[str]:
 def collect_rocm_payload(build: Path, worker: Path, payload: Path, metadata: dict, licenses: dict[str, Path]) -> None:
     """Gather the worker, its backend modules, their provenance and licenses, as stage expects."""
     rocm = runpy.run_path(str(ROOT / "packaging/rocm.py"))
-    backends = None
-    for line in (build / "CMakeCache.txt").read_text().splitlines():
-        if line.startswith("NATIVE_GGML_BACKEND_DIR:"):
-            backends = Path(line.split("=", 1)[1])
-    if backends is None or not backends.is_dir():
-        raise RuntimeError("The ExecuTorch build did not collect its ggml backend modules")
+    backends = runpy.run_path(str(ROOT / "packaging/linux.py"))["ggml_backend_dir"](build)
     if payload.exists():
         shutil.rmtree(payload)
     payload.mkdir(parents=True)
@@ -267,18 +274,19 @@ def main(*, editable: bool = False) -> None:
     target = (platform.system(), platform.machine())
     if target not in {("Darwin", "arm64"), ("Linux", "x86_64")}:
         raise RuntimeError(
-            "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA or ROCm."
+            "Source installation supports Apple silicon macOS or Linux x86_64 with CUDA, ROCm or Intel Vulkan."
         )
     backend = os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
-    if target[0] == "Linux" and backend not in {"cuda", "rocm"}:
-        raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda or rocm, not {backend!r}")
+    if target[0] == "Linux" and backend not in {"cuda", "rocm", "intel"}:
+        raise RuntimeError(f"MUSE_INFERENCE_NATIVE_BACKEND must be cuda, rocm or intel, not {backend!r}")
     if target[0] == "Linux" and backend == "rocm" and os.environ.get("MUSE_INFERENCE_NATIVE_PAYLOAD"):
         package_rocm(editable=editable)
         return
     rocm = target[0] == "Linux" and backend == "rocm"
-    cuda = target[0] == "Linux" and not rocm
-    linux = cuda or rocm
-    toolchain_cache_key = ""
+    intel = target[0] == "Linux" and backend == "intel"
+    cuda = target[0] == "Linux" and backend == "cuda"
+    linux = target[0] == "Linux"
+    toolchain_cache_key = ":intel:vulkan" if intel else ""
     if rocm:
         toolchain = rocm_toolchain()
         libzip = rocm_libzip()
@@ -294,13 +302,16 @@ def main(*, editable: bool = False) -> None:
         os.environ["CUDA_HOME"] = str(toolkit)
         os.environ["PATH"] = str(nvcc.parent) + os.pathsep + os.environ["PATH"]
         toolchain_cache_key = f":{nvcc}:{nvcc_args}:{version}"
-    for tool in (
-        ("git", "cmake", "nvcc", "patchelf", "readelf", "ldd", "make")
-        if cuda
-        else ("git", "cmake", "patchelf", "readelf", "ldd", "make")
-        if rocm
-        else ("git", "cmake", "xcrun", "make")
-    ):
+    tools = ["git", "cmake", "make"]
+    if linux:
+        tools.extend(["patchelf", "readelf", "ldd"])
+        if cuda:
+            tools.append("nvcc")
+        elif intel:
+            tools.append("glslc")
+    else:
+        tools.append("xcrun")
+    for tool in tools:
         if not shutil.which(tool):
             raise RuntimeError(
                 f"Missing build tool: {tool}. Install the platform toolchain and Python build requirements."
@@ -313,16 +324,20 @@ def main(*, editable: bool = False) -> None:
 
         if torch.version.cuda != "13.2":
             raise RuntimeError("Building the CUDA worker requires PyTorch built with CUDA 13.2.")
-    elif not rocm:
+    elif not linux:
         check_macos(minimum)
         check_metal()
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     source = acquisition["source_checkout"](editable=editable)
     revision = acquisition["source_metadata"]()["revision"]
+    overlays = acquisition["intel_patches"]() if intel else {}
+    overlay_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in overlays.items()}
+    if intel:
+        toolchain_cache_key += ":" + json.dumps(overlay_hashes, sort_keys=True)
     torch_version = "mlx"
-    if rocm:
+    if rocm or intel:
         # ExecuTorch's kernel code generation reads torchgen from the installed torch
-        # package; the ROCm build does not import torch.
+        # package; neither native build imports torch.
         expected_torch = runpy.run_path(str(source / "torch_pin.py"))["TORCH_VERSION"]
         try:
             torch_version = installed_version("torch")
@@ -388,6 +403,8 @@ def main(*, editable: bool = False) -> None:
             with tempfile.TemporaryDirectory(dir=snapshot.parent) as temporary:
                 staged = Path(temporary) / "executorch"
                 acquisition["copy_sources"](source, staged, editable=editable)
+                if intel:
+                    acquisition["apply_intel_patches"](staged, overlays)
                 staged.rename(snapshot)
         ffmpeg_prefix = None
         if cuda:
@@ -408,6 +425,8 @@ def main(*, editable: bool = False) -> None:
             if ffmpeg["supports_mp4"](snapshot):
                 ffmpeg_prefix = ffmpeg["build_ffmpeg"](build, jobs)
                 backend_options.extend(ffmpeg["cmake_options"](ffmpeg_prefix))
+        elif intel:
+            backend_options = intel_options(snapshot)
         elif rocm:
             backend_options = rocm_options(toolchain, libzip, snapshot)
         else:
@@ -480,7 +499,9 @@ def main(*, editable: bool = False) -> None:
             else:
                 raise RuntimeError("The ExecuTorch build did not provide MLX_METALLIB_PATH")
         staging = runpy.run_path(str(ROOT / "packaging/stage.py"))
-        staging["stage"](source, worker, editable=editable, ffmpeg_prefix=ffmpeg_prefix)
+        staging["stage"](
+            source, worker, editable=editable, ffmpeg_prefix=ffmpeg_prefix, intel_patches=overlay_hashes
+        )
 
 
 if __name__ == "__main__":

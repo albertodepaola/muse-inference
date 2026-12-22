@@ -1,7 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Live image smoke for the pulled CUDA default, local CUDA solo, or Metal DFlash2. Use the wheel's python -I."""
+"""Live image smoke for native GPUs, CUDA and Metal. Use the installed wheel's python -I."""
 
 from __future__ import annotations
 
@@ -99,8 +99,10 @@ def png(rgb: tuple[int, int, int], level: int = 6) -> bytes:
     )
 
 
-def server_command(model: Path | None, entries: int | None, port: int) -> list[str]:
+def server_command(model: Path | None, entries: int | None, port: int, *, native: bool = False) -> list[str]:
     serve = [sys.executable, "-I", "-m", "muse_inference", "serve"]
+    if native:
+        return [*serve, "--port", str(port), "--native-device", "gpu", "--concurrency", "1", "--context", "8192"]
     if model is None:
         return [*serve, "--port", str(port)]
     if sys.platform == "linux":
@@ -137,11 +139,11 @@ def server_command(model: Path | None, entries: int | None, port: int) -> list[s
 
 
 @contextmanager
-def dedicated_server(model: Path | None, entries: int | None, out: Path):
+def dedicated_server(model: Path | None, entries: int | None, out: Path, *, native: bool = False):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    command = server_command(model, entries, port)
+    command = server_command(model, entries, port, native=native)
     (out / "command.json").write_text(json.dumps(command, indent=2))
     log_path = out / "server.log"
     with log_path.open("wb") as log:
@@ -167,7 +169,7 @@ def dedicated_server(model: Path | None, entries: int | None, out: Path):
                     time.sleep(0.25)
                 else:
                     raise RuntimeError(f"server did not start (exit={proc.poll()}); see {log_path}")
-            if model is None:
+            if model is None and not native:
                 worker = (runtime.native_dir() / "muse_glimmer_batching_worker").resolve()
                 pids = subprocess.check_output(["ps", "-s", str(proc.pid), "-o", "pid="], text=True).split()
                 workers = [Path("/proc") / pid for pid in pids if (Path("/proc") / pid / "exe").resolve() == worker]
@@ -217,6 +219,27 @@ def cuda_default_trial(out: Path) -> None:
         for color, rgb in (("red", (240, 8, 9)), ("blue", (8, 11, 242))):
             answer = client.generate(QUESTION, image=png(rgb), system=SYSTEM, temperature=0, max_tokens=128)
             print(json.dumps({"expected": color, "answer": answer}), file=log, flush=True)
+            check_color(answer, color)
+
+
+def native_selected_trial(out: Path) -> None:
+    selected = download.default_model()
+    if selected is None or selected.path.suffix != ".ptn" or not selected.vision:
+        raise ValueError("pull a native Glimmer export with vision before running --native-selected")
+    with dedicated_server(None, None, out, native=True) as port, (out / "answers.jsonl").open("w") as log:
+        client = Client(base_url=f"http://127.0.0.1:{port}/v1", model=selected.model_id, timeout=200)
+        for color, rgb in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
+            content = [client.image_part(png(rgb)), {"type": "text", "text": QUESTION}]
+            result = client.chat(
+                [{"role": "user", "content": content}], temperature=0, reasoning_effort="low", max_tokens=512
+            )
+            choice = result["choices"][0]
+            answer = choice["message"].get("content") or ""
+            finish = choice["finish_reason"]
+            print(json.dumps({"model": selected.model_id, "expected": color, "answer": answer,
+                              "finish_reason": finish, "usage": result["usage"]}), file=log, flush=True)
+            if finish != "stop":
+                raise ValueError(f"expected complete answer for {color}, got finish_reason={finish}")
             check_color(answer, color)
 
 
@@ -334,6 +357,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model", type=Path, help="local CUDA solo or Metal DFlash2 image export")
     source.add_argument("--cuda-default", action="store_true", help="pull glimmer_1_0 and serve the CUDA default")
+    source.add_argument("--native-selected", action="store_true", help="serve the selected .ptn on a native GPU")
     parser.add_argument(
         "--output", required=True, type=Path, help="new directory for logs and results"
     )
@@ -345,9 +369,16 @@ def main():
     args = parser.parse_args()
     if args.cuda_default and (sys.platform != "linux" or args.also_cache_off):
         parser.error("--cuda-default requires Linux and tests unmodified serving defaults")
+    if args.native_selected and (sys.platform != "linux" or args.also_cache_off):
+        parser.error("--native-selected requires Linux and tests the selected profile with caching enabled")
     provenance = verify_install(args.wheel.resolve())
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=False)
+    if args.native_selected:
+        (output / "install.json").write_text(json.dumps(provenance, indent=2))
+        native_selected_trial(output)
+        print(f"PASS: native GPU, red and blue images; logs: {output}", flush=True)
+        return
     if args.cuda_default:
         (output / "install.json").write_text(json.dumps(provenance, indent=2))
         cuda_default_trial(output)

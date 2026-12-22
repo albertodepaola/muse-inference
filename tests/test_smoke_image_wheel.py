@@ -36,6 +36,21 @@ def rows():
     }
 
 
+def test_selected_native_trial_requires_gpu_and_keeps_pulled_profile():
+    command = smoke.server_command(None, None, 1234, native=True)
+    assert command[command.index("--native-device") + 1] == "gpu"
+    assert command[command.index("--port") + 1] == "1234"
+    assert not {"--model", "--tokenizer", "--dflash-n-draft"} & set(command)
+
+
+@pytest.mark.parametrize("suffix,vision", [(".pte", "vision.ptn"), (".ptn", None)])
+def test_selected_native_trial_requires_native_vision(tmp_path, monkeypatch, suffix, vision):
+    selected = SimpleNamespace(path=tmp_path / ("model" + suffix), vision=vision)
+    monkeypatch.setattr(smoke.download, "default_model", lambda: selected)
+    with pytest.raises(ValueError, match="native Glimmer export with vision"):
+        smoke.native_selected_trial(tmp_path)
+
+
 def test_cache_controls(rows):
     smoke.check_cache(rows, 8)
     for row in rows.values():

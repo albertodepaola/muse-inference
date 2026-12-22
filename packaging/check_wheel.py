@@ -41,6 +41,10 @@ def linux_runtime(provenance: dict, local: str | None, linux: dict) -> frozenset
         raise ValueError("CUDA wheels must not carry a local version")
     if backend == "cuda" and provenance.get("cuda_version") == "13.2":
         return linux["CUDA_DRIVER_LIBRARIES"]
+    if backend == "intel":
+        if local != "intel" or provenance.get("gpu_backend") != "vulkan" or provenance.get("ggml_backend_dl") is not True:
+            raise ValueError("Intel wheels require +intel and runtime-loaded Vulkan provenance")
+        return linux["INTEL_SYSTEM_LIBRARIES"]
     if backend == "rocm":
         version, targets = provenance.get("rocm_version"), provenance.get("gpu_targets")
         if not (
@@ -54,7 +58,7 @@ def linux_runtime(provenance: dict, local: str | None, linux: dict) -> frozenset
             raise ValueError(f"ROCm {version} wheels must carry the local version rocm{version}")
         # A ROCm worker uses the GCC runtime that manylinux_2_34 systems provide.
         return linux["rocm_runtime_libraries"](version) | linux["CXX_RUNTIME_LIBRARIES"]
-    raise ValueError("Linux wheels require CUDA 13.2 provenance, or ROCm provenance and version")
+    raise ValueError("Linux wheels require CUDA 13.2 provenance, Intel Vulkan or ROCm provenance and version")
 
 
 # Any library of the ROCm runtime, listed or not: it comes from the system or AMD's runtime
@@ -71,9 +75,9 @@ def check_unbundled(native: Path, system: frozenset[str]) -> None:
 
 
 def file_runtime(binary: Path, provenance: dict, system: frozenset[str], linux: dict) -> frozenset[str]:
-    """What one file may load from the system. In a ROCm wheel only the HIP backend, which ggml
-    loads only where ROCm is present, may link the ROCm runtime; the worker and CPU modules must
-    start without it, so a host without ROCm still serves on the CPU."""
+    """Only a loadable GPU module may require the corresponding GPU runtime."""
+    if provenance.get("backend") == "intel" and binary.name != linux["VULKAN_MODULE"]:
+        return system - {"libvulkan.so.1"}
     if provenance.get("backend") != "rocm":
         return system
     if binary.name == runpy.run_path(str(ROOT / "packaging/rocm.py"))["HIP_MODULE"]:
@@ -91,7 +95,13 @@ def install_environment(environment: Path, root: Path) -> dict[str, str]:
 
 
 def check_modules(native: Path, provenance: dict) -> None:
-    """A ROCm wheel's worker loads ggml's CPU and HIP backends from its own directory."""
+    """Native builds load ggml's CPU and GPU backends from the worker's directory."""
+    if provenance.get("backend") == "intel":
+        linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
+        linux["intel_modules"](native)
+        if "libvulkan.so.1" not in linux["needed"](native / linux["VULKAN_MODULE"]):
+            raise ValueError("Intel ggml module does not link the Vulkan loader")
+        return
     if provenance.get("backend") != "rocm":
         return
     rocm = runpy.run_path(str(ROOT / "packaging/rocm.py"))
@@ -138,7 +148,7 @@ def check_wheel(wheel: Path) -> None:
     local, candidate_tag = parse_name(wheel.name, version)
     linux = candidate_tag in LINUX_TAGS
     tag = candidate_tag if linux else f"py3-none-macosx_{target[0]}_0_arm64"
-    # Only Linux GPU backends ship local-version wheels, and only on GitHub Releases.
+    # Only Linux GPU backends use local version tags.
     full_version = f"{version}+{local}" if local and linux else version
     if wheel.name != f"muse_inference-{full_version}-{tag}.whl":
         raise ValueError(f"Expected muse-inference {version} ({tag}), got {wheel.name}")
@@ -234,7 +244,7 @@ def check_wheel(wheel: Path) -> None:
 
 # Run inside the installed wheel's environment, from an empty working directory: every
 # packaged model this installation can serve must give the launcher valid options. The
-# ROCm worker serves only .ptn exports and the other workers only .pte ones; a ROCm wheel
+# native workers serve only .ptn exports and the other workers only .pte ones. A native wheel
 # whose catalog has no .ptn export yet checks the default model's profile with a .ptn.
 INSTALLED_MODELS_CHECK = """
 import platform
@@ -244,7 +254,7 @@ from muse_inference.catalog import is_model, load_catalog
 from muse_inference.config import Settings, load_settings
 from muse_inference.download import _model_source
 from muse_inference.glimmer import server_options
-from muse_inference.resources import installed_backend
+from muse_inference.resources import NATIVE_BACKENDS, installed_backend
 
 target = f'{platform.system().lower()}-{platform.machine().lower()}'
 pte = Path.cwd() / 'model.pte'
@@ -252,7 +262,7 @@ pte.touch()
 pte.with_name('aoti_cuda_blob.ptd').touch()
 ptn = Path.cwd() / 'model.ptn'
 ptn.touch()
-rocm = installed_backend() == 'rocm'
+ptn_build = installed_backend() in NATIVE_BACKENDS
 catalog = load_catalog()
 tokenizers, workers = set(), set()
 
@@ -277,32 +287,30 @@ for name, release in catalog.models.items():
             # its model only online, so it counts as a .pte here.
             model = next((file for file in locations[target].files or () if is_model(file)), '')
             native = Path(model).suffix == '.ptn'
-            if native == rocm:
+            if native == ptn_build:
                 # Validate every profile for this engine, regardless of the build host's GPU.
                 check(_model_source(name, variant, servable=False), ptn if native else pte)
-if rocm and not workers:
+if ptn_build and not workers:
     check(catalog.models[catalog.resolve('glimmer')].serving, ptn)
 assert tokenizers and workers, f'No packaged model for {target}'
 """
 
 
-# Also run inside the installed wheel's environment, after INSTALLED_MODELS_CHECK: the ROCm
-# worker must report a CPU without the ROCm runtime, which the HIP backend alone loads at run
-# time. The fresh environment has none of AMD's runtime wheels, and CI runs this before it
-# installs them.
+# Run after INSTALLED_MODELS_CHECK. The CPU module must load even on a host
+# without a GPU driver. Only the HIP or Vulkan module may need that runtime.
 INSTALLED_DEVICE_CHECK = """
 import os
 from muse_inference.glimmer import parse_device_report, probe_native_devices
-from muse_inference.resources import installed_backend
+from muse_inference.resources import NATIVE_BACKENDS, installed_backend
 from muse_inference.runtime import native_dir
 
-if installed_backend() == 'rocm':
+if installed_backend() in NATIVE_BACKENDS:
     env = {key: value for key, value in os.environ.items() if key != 'LD_LIBRARY_PATH'}
     for name in workers:
         result = probe_native_devices(native_dir() / name, env)
         report = parse_device_report(result) if result is not None else None
         assert report is not None and 'cpu' in report.types and report.returncode == 0, (
-            f'{name} reports no CPU device without the ROCm runtime: {result and (result.stdout + result.stderr)}')
+            f'{name} reports no CPU device: {result and (result.stdout + result.stderr)}')
 """
 
 

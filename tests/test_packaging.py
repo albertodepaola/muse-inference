@@ -291,13 +291,13 @@ def test_a_prebuilt_rocm_payload_stages_from_anywhere(tmp_path, monkeypatch):
         stage(source, payload)
 
 
-def test_linux_backend_must_be_cuda_or_rocm(monkeypatch):
+def test_linux_backend_must_be_known(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     build = runpy.run_path(str(root / "packaging/build_native.py"))
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "hip")
-    with pytest.raises(RuntimeError, match="must be cuda or rocm"):
+    with pytest.raises(RuntimeError, match="must be cuda, rocm or intel"):
         build["main"]()
 
 
@@ -337,11 +337,11 @@ def test_cuda_video_wheel_must_link_ffmpeg_and_include_its_source_notice(tmp_pat
 
 
 @pytest.mark.parametrize(("backend", "system", "suffix"), [
-    ("rocm", "Linux", "+rocm10.0"), ("cuda", "Linux", ""), (None, "Linux", ""),
+    ("intel", "Linux", "+intel"), ("rocm", "Linux", "+rocm10.0"), ("cuda", "Linux", ""), (None, "Linux", ""),
     # Only Linux builds read the backend variable; a Mac build stays the Metal wheel.
     ("rocm", "Darwin", ""),
 ])
-def test_rocm_build_labels_its_version(tmp_path, monkeypatch, backend, system, suffix):
+def test_linux_build_labels_its_version(tmp_path, monkeypatch, backend, system, suffix):
     pytest.importorskip("setuptools")
     root = Path(__file__).resolve().parents[1]
     env = {key: value for key, value in os.environ.items() if key != "MUSE_INFERENCE_NATIVE_BACKEND"}
@@ -354,6 +354,8 @@ def test_rocm_build_labels_its_version(tmp_path, monkeypatch, backend, system, s
     info = Parser().parsestr(next(tmp_path.glob("*.egg-info/PKG-INFO")).read_text())
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
     assert info["Version"] == version + suffix
+    # All backend wheels link to the same public source tag.
+    assert f"Source, https://github.com/meta-models/muse-inference/tree/v{version}" in info.get_all("Project-URL")
 
 
 BASE_VERSION = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]["version"]
@@ -382,9 +384,9 @@ def test_version_includes_the_installed_local_label(monkeypatch, installed, expe
         importlib.reload(muse_inference)
 
 
-@pytest.mark.parametrize("backend", ["rocm", "cuda"])
+@pytest.mark.parametrize("backend", ["rocm", "intel", "cuda"])
 def test_the_install_check_covers_what_the_installation_serves(tmp_path, monkeypatch, backend):
-    # The ROCm worker refuses the catalog's CUDA exports, so its check must not try them.
+    # Native workers refuse the catalog's CUDA exports, so their checks must not try them.
     if importlib.util.find_spec("muse_inference._vendor") is None:
         pytest.skip("Unstaged source checkout: the install check parses options with the staged launcher")
     from muse_inference import download, glimmer, resources
@@ -500,7 +502,8 @@ def test_installed_package_uses_its_own_shared_resources(tmp_path, mode):
         description = metadata.get_payload()
         repository = "https://github.com/meta-models/muse-inference"
         assert description.startswith("# muse-inference\n")
-        assert f"{repository}/blob/v{metadata['Version']}/docs/rocm.md#building-from-source" in description
+        assert metadata["Version"].partition("+")[0] == BASE_VERSION
+        assert f"{repository}/blob/v{BASE_VERSION}/docs/rocm.md#building-from-source" in description
         if platform.system() == "Linux":
             assert wheel.name.endswith("-py3-none-linux_x86_64.whl")
         else:
@@ -509,10 +512,10 @@ def test_installed_package_uses_its_own_shared_resources(tmp_path, mode):
             assert tag in set(mac_platforms((26, 2), "arm64"))
             assert tag in set(mac_platforms((27, 0), "arm64"))
             assert tag not in set(mac_platforms((15, 0), "arm64"))
-        source_url = f"{repository}/tree/v{metadata['Version']}"
+        source_url = f"{repository}/tree/v{BASE_VERSION}"
         assert f"Repository, {repository}" in metadata.get_all("Project-URL")
         assert f"Source, {source_url}" in metadata.get_all("Project-URL")
-        assert f"/blob/v{metadata['Version']}/default_config.toml" in description
+        assert f"/blob/v{BASE_VERSION}/default_config.toml" in description
     run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)])
     if mode == "wheel":
         shutil.rmtree(project)

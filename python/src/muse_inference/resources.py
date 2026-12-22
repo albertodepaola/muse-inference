@@ -37,6 +37,10 @@ def installed_rocm_version() -> str | None:
     return version if isinstance(version, str) else None
 
 
+# Only these workers build ExecuTorch's native .ptn engine.
+NATIVE_BACKENDS = {"rocm": "ROCm", "intel": "Intel Vulkan"}
+
+
 def served_model_suffix() -> str:
-    """The model format this build serves: .ptn for the ROCm build, .pte for the CUDA and Metal builds."""
-    return ".ptn" if installed_backend() == "rocm" else ".pte"
+    """The model format this build serves: .ptn for native builds, .pte for the CUDA and Metal builds."""
+    return ".ptn" if installed_backend() in NATIVE_BACKENDS else ".pte"

@@ -32,7 +32,7 @@ MLX_SUBMODULES = [
 ]
 
 CUDA_SUBMODULES = [path for path in MLX_SUBMODULES if path != "backends/mlx/third-party/mlx"]
-# The ROCm build compiles ExecuTorch's native ggml engine, whose CMake needs ggml's sources.
+# ROCm and Intel builds compile ExecuTorch's native ggml engine, whose CMake needs ggml's sources.
 NATIVE_SUBMODULES = ["backends/native/third-party/llama.cpp"]
 # What released metadata records as the ExecuTorch source when the submodule is fetched over SSH, as a
 # private fork is: the public project it is based on, marked as patched, since the pinned revision is a
@@ -53,7 +53,7 @@ def required_submodules(*, all_backends: bool = False) -> list[str]:
         return [*MLX_SUBMODULES, *NATIVE_SUBMODULES]
     if platform.system() != "Linux":
         return MLX_SUBMODULES
-    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") == "rocm":
+    if os.environ.get("MUSE_INFERENCE_NATIVE_BACKEND") in {"rocm", "intel"}:
         return [*CUDA_SUBMODULES, *NATIVE_SUBMODULES]
     return CUDA_SUBMODULES
 
@@ -198,6 +198,34 @@ def local_source_hash(source: Path) -> str:
         else:
             digest.update(b"deleted")
     return digest.hexdigest() if changed else ""
+
+
+INTEL_OVERLAYS = {
+    "executorch.patch": ".",
+    "ggml.patch": "backends/native/third-party/llama.cpp",
+}
+
+
+def intel_patches() -> dict[str, bytes]:
+    """Keep patch bytes identical between cache lookup and snapshot creation."""
+    directory = ROOT / "packaging/native/intel"
+    return {name: (directory / name).read_bytes() for name in INTEL_OVERLAYS}
+
+
+def apply_intel_patches(snapshot: Path, patches: dict[str, bytes]) -> None:
+    """Apply only to the private source copy used by the Intel build."""
+    for name, contents in patches.items():
+        root = snapshot / INTEL_OVERLAYS[name]
+        if (root / ".git").exists():
+            raise ValueError(f"Expected an unversioned build snapshot at {root}")
+        # A build cache inside the checkout must not inherit the parent repository.
+        subprocess.run(
+            ["git", "apply", "--no-index", "--whitespace=error", "-"],
+            cwd=root,
+            input=contents,
+            check=True,
+            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(root.resolve().parent)},
+        )
 
 
 def copy_sources(source: Path, destination: Path, *, editable: bool = False) -> None:

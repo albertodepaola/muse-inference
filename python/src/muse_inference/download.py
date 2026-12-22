@@ -42,7 +42,7 @@ from .catalog import (
     is_model,
     load_catalog,
 )
-from .resources import installed_backend, served_model_suffix
+from .resources import NATIVE_BACKENDS, installed_backend, served_model_suffix
 from .terminal import print_path
 
 # Hub 2 uses httpx2; Hub 1 uses httpx.
@@ -63,9 +63,7 @@ class PulledModel(ModelExport):
 
 
 def served_engines() -> set[str]:
-    """The engines this installation's worker runs: the ROCm wheel runs only the native engine."""
-    from .glimmer import NATIVE_BACKENDS
-
+    """The engines this installation's worker runs."""
     return {"native"} if installed_backend() in NATIVE_BACKENDS else {"pte"}
 
 
@@ -124,10 +122,10 @@ def unservable(version: str, variant: str, target: str, engine: str) -> str:
         return (
             f"This installation cannot serve {version!r} variant {variant!r} for {target}: it is a .ptn export, "
             "and this worker lacks ExecuTorch's native backend. Install the +rocm10.0 wheel from GitHub "
-            "Releases to serve .ptn exports."
+            "Releases or build for Intel Vulkan to serve .ptn exports."
         )
     return (
-        f"This ROCm build serves .ptn exports, and {version!r} variant {variant!r} for {target} is not one. "
+        f"This {NATIVE_BACKENDS.get(installed_backend(), 'native')} build serves .ptn exports, and {version!r} variant {variant!r} for {target} is not one. "
         "Pull a .ptn variant (see pull --list), serve a local .ptn with --model, or set "
         "MUSE_INFERENCE_CATALOG to a catalog that lists one."
     )
@@ -202,10 +200,9 @@ def _check_servable(model: str, export: str) -> None:
     before anything is downloaded or saved. A build that records no backend (a source checkout) is not checked."""
     backend = installed_backend()
     suffix = PurePosixPath(model).suffix
-    if backend == "rocm" and suffix != ".ptn":
-        # The ROCm worker is built only with the native backend, so a .pte export cannot run on it.
+    if backend in NATIVE_BACKENDS and suffix != ".ptn":
         raise ValueError(
-            f"This ROCm build serves .ptn exports, and {export} is not one. "
+            f"This {NATIVE_BACKENDS[backend]} build serves .ptn exports, and {export} is not one. "
             "Serve a local .ptn with --model, or set MUSE_INFERENCE_CATALOG to a catalog that lists one."
         )
     if backend == "cuda" and suffix != ".pte":
@@ -215,7 +212,7 @@ def _check_servable(model: str, export: str) -> None:
 
 def missing_model_hint() -> str:
     """What serve asks for when no model is set or pulled: this build's catalog route or a local model."""
-    if installed_backend() == "rocm":
+    if installed_backend() in NATIVE_BACKENDS:
         return "Run muse-inference pull glimmer or pass --model /path/to/model.ptn."
     return "Run muse-inference pull glimmer or pass --model /path/to/model.pte."
 

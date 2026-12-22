@@ -21,7 +21,13 @@ from typing import NamedTuple
 from ._pte import has_vision_encoder
 from .catalog import DFLASH_DRAFTS
 from .config import Settings
-from .resources import installed_backend, installed_rocm_version, native_dir, resource_path
+from .resources import (
+    NATIVE_BACKENDS,
+    installed_backend,
+    installed_rocm_version,
+    native_dir,
+    resource_path,
+)
 
 
 def supports_images(model: Path) -> bool:
@@ -158,9 +164,6 @@ def launcher_help() -> str:
 
 # Backends whose wheel builds the worker with ExecuTorch's native backend. Every launcher
 # lists native, so only the wheel's provenance says what its worker can load.
-NATIVE_BACKENDS = ("rocm",)
-
-
 def native_serving_supported() -> bool:
     if installed_backend() not in NATIVE_BACKENDS:
         return False
@@ -299,8 +302,9 @@ MAX_VISION_PATCHES = 4096
 def server_options(model: Path, settings: Settings) -> list[str]:
     tokenizer = resource_path(settings.tokenizer)
     native = model.suffix == ".ptn"
-    if not native and installed_backend() == "rocm":
-        raise ValueError(f"This ROCm build serves .ptn models only; {model.name} is an export for the CUDA or Metal build.")
+    build = installed_backend()
+    if not native and build in NATIVE_BACKENDS:
+        raise ValueError(f"This {NATIVE_BACKENDS[build]} build serves .ptn models only; {model.name} is an export for the CUDA or Metal build.")
     backend = "native" if native else "cuda" if platform.system() == "Linux" else "mlx"
     options = [
         "--worker-bin",
@@ -632,6 +636,16 @@ def parse_device_report(result: subprocess.CompletedProcess) -> DeviceReport | N
         return None
     types = frozenset(kind for device in devices if isinstance(kind := device.get("type"), str))
     reasons = "; ".join(f"{issue.get('module')}: {issue.get('reason')}" for issue in issues)
+    if installed_backend() == "intel":
+        # The launcher passes "gpu", which always opens ggml GPU index zero.
+        # Never count a second Intel card or a software Vulkan ICD as that GPU.
+        first = next((d for d in devices if d.get("gpu_index") == 0), {})
+        description = str(first.get("description", ""))
+        if (first.get("backend") != "Vulkan" or "intel" not in description.lower()
+                or first.get("type") not in ("gpu", "igpu")):
+            types = types - GPU_DEVICE_TYPES
+            reason = f"expected an Intel Vulkan GPU at index 0, found {description or 'none'}. Check the Vulkan driver and render device access"
+            reasons = f"{reason}; {reasons}" if reasons else reason
     return DeviceReport(types, reasons, result.returncode)
 
 
@@ -647,7 +661,7 @@ def choose_native_device(settings: Settings, report: DeviceReport | None) -> Set
         raise ValueError(f"The native worker's device check failed with exit code {report.returncode}: {issues}")
     if report.types & GPU_DEVICE_TYPES:
         # The GPU loads without rocBLAS's kernels for its architecture, but its first GEMM aborts.
-        missing_kernels = missing_rocm_kernels()
+        missing_kernels = "" if installed_backend() == "intel" else missing_rocm_kernels()
         if not missing_kernels:
             return settings.model_copy(update={"native_device": "gpu"})
         if settings.native_device == "gpu":
@@ -665,7 +679,31 @@ def resolve_native_device(settings: Settings, env: dict[str, str] | None = None)
     if settings.native_device == "cpu":
         return settings
     result = probe_native_devices(native_dir() / settings.worker, env)
-    return choose_native_device(settings, None if result is None else parse_device_report(result))
+    report = None if result is None else parse_device_report(result)
+    if report is None and installed_backend() == "intel":
+        detail = result.stderr.strip() if result is not None else "could not run worker or timed out"
+        raise ValueError(f"Intel Vulkan device probe failed: {detail or 'invalid worker response'}")
+    return choose_native_device(settings, report)
+
+
+def intel_worker_environment() -> dict[str, str]:
+    """Prefer Intel's Mesa ICD on mixed-vendor systems. Respect explicit loader settings."""
+    env = os.environ.copy()
+    if not any(key in env for key in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES")):
+        env.setdefault("VK_LOADER_DRIVERS_SELECT", "intel*")
+    return env
+
+
+def _linux_native_worker(settings: Settings) -> tuple[Settings, dict[str, str] | None]:
+    intel = installed_backend() == "intel"
+    env = intel_worker_environment() if intel else use_rocm_runtime(None)
+    settings = resolve_native_device(settings, env)
+    if intel and env is not None and settings.native_device == "gpu" and settings.concurrency > 1:
+        # Only the first batch after idle waits up to 2 ms for other sessions.
+        env.setdefault("MUSE_INTEL_BATCH_WAIT", "1")
+        # Multiple owners can leave entire tiles of the attention mask empty.
+        env.setdefault("GGML_VK_XE2_SKIP_MASKED", "1")
+    return settings, env
 
 
 def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_sessions: bool):
@@ -674,8 +712,7 @@ def build_app(model: Path, settings: Settings, *, api_dialect: str, evict_idle_s
     if model.suffix == ".ptn" and not native_serving_supported():
         raise ValueError("This installation cannot serve .ptn models: its worker lacks ExecuTorch's native backend.")
     if model.suffix == ".ptn" and platform.system() == "Linux":
-        worker_env = use_rocm_runtime(None)
-        settings = resolve_native_device(settings, worker_env)
+        settings, worker_env = _linux_native_worker(settings)
     else:
         worker_env = worker_environment(settings)
     options = [*server_options(model, settings), "--api-dialect", api_dialect]
