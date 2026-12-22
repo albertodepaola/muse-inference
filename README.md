@@ -35,7 +35,7 @@ See the [ROCm guide](docs/rocm.md#prerequisites) to find the right device packag
 
 </details>
 
-**Intel GPU on Linux** — Follow the [Intel build and launch guide](docs/intel.md) to run Glimmer 1.0 or 1.5 with the `+intel` wheel.
+**Intel GPU on Linux** — [Build the Vulkan wheel](docs/intel.md) for Glimmer 1.0 or 1.5.
 
 **Mac or NVIDIA CUDA:** Install from PyPI in the active environment:
 
