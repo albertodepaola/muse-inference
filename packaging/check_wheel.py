@@ -99,8 +99,7 @@ def check_modules(native: Path, provenance: dict) -> None:
     if provenance.get("backend") == "intel":
         linux = runpy.run_path(str(ROOT / "packaging/linux.py"))
         linux["intel_modules"](native)
-        if "libvulkan.so.1" not in linux["needed"](native / linux["VULKAN_MODULE"]):
-            raise ValueError("Intel ggml module does not link the Vulkan loader")
+        linux["check_intel_runtime"](linux["needed"](native / linux["VULKAN_MODULE"]))
         return
     if provenance.get("backend") != "rocm":
         return

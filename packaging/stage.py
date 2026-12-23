@@ -82,16 +82,12 @@ def stb_directory(build: Path) -> Path:
 
 
 def stage(
-    source: Path, worker_dir: Path, *, editable: bool = False, ffmpeg_prefix: Path | None = None,
-    intel_patches: dict[str, str] | None = None,
+    source: Path, worker_dir: Path, *, editable: bool = False, ffmpeg_prefix: Path | None = None
 ) -> None:
     # Validate the entire replacement before touching an existing editable install.
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=PACKAGE) as temporary:
         staged = Path(temporary)
-        revision = _stage(
-            source, worker_dir, staged, editable=editable, ffmpeg_prefix=ffmpeg_prefix,
-            intel_patches=intel_patches,
-        )
+        revision = _stage(source, worker_dir, staged, editable=editable, ffmpeg_prefix=ffmpeg_prefix)
         for name in ("_vendor", "_native"):
             destination = PACKAGE / name
             if destination.exists():
@@ -133,8 +129,7 @@ def rocm_provenance(payload: Path) -> dict:
 
 
 def _stage(
-    source: Path, worker_dir: Path, package: Path, *, editable: bool, ffmpeg_prefix: Path | None = None,
-    intel_patches: dict[str, str] | None = None,
+    source: Path, worker_dir: Path, package: Path, *, editable: bool, ffmpeg_prefix: Path | None = None
 ) -> str:
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     linux = platform.system() == "Linux"
@@ -163,8 +158,6 @@ def _stage(
     worker = worker_dir / "muse_glimmer_batching_worker"
     if intel:
         metadata.update(backend="intel", ggml_backend_dl=True, gpu_backend="vulkan")
-        if intel_patches:
-            metadata["intel_patch_sha256"] = intel_patches
     if cuda:
         metadata["backend"] = "cuda"
         metadata["cuda_version"] = "13.2"
@@ -231,6 +224,7 @@ def _stage(
     if intel:
         backends = bundler["ggml_backend_dir"](worker_dir.parents[2])
         modules = bundler["intel_modules"](backends)
+        bundler["check_intel_runtime"](bundler["needed"](backends / bundler["VULKAN_MODULE"]))
         bundler["bundle"](worker, native, modules=modules, system=bundler["INTEL_SYSTEM_LIBRARIES"])
     elif rocm:
         patterns = runpy.run_path(str(ROOT / "packaging/rocm.py"))["MODULE_PATTERNS"]

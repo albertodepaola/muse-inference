@@ -8,7 +8,7 @@ include models.yaml
 recursive-include tokenizers *.json *.jinja README.md
 recursive-include build_backend *.py
 recursive-include packaging *.py
-recursive-include packaging/native CMakeLists.txt *.patch
+recursive-include packaging/native CMakeLists.txt
 recursive-include packaging/licenses *
 prune third-party/executorch
 global-exclude .git __pycache__ *.pyc

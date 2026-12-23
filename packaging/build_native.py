@@ -330,10 +330,6 @@ def main(*, editable: bool = False) -> None:
     acquisition = runpy.run_path(str(ROOT / "packaging/source.py"))
     source = acquisition["source_checkout"](editable=editable)
     revision = acquisition["source_metadata"]()["revision"]
-    overlays = acquisition["intel_patches"]() if intel else {}
-    overlay_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in overlays.items()}
-    if intel:
-        toolchain_cache_key += ":" + json.dumps(overlay_hashes, sort_keys=True)
     torch_version = "mlx"
     if rocm or intel:
         # ExecuTorch's kernel code generation reads torchgen from the installed torch
@@ -403,8 +399,6 @@ def main(*, editable: bool = False) -> None:
             with tempfile.TemporaryDirectory(dir=snapshot.parent) as temporary:
                 staged = Path(temporary) / "executorch"
                 acquisition["copy_sources"](source, staged, editable=editable)
-                if intel:
-                    acquisition["apply_intel_patches"](staged, overlays)
                 staged.rename(snapshot)
         ffmpeg_prefix = None
         if cuda:
@@ -499,9 +493,7 @@ def main(*, editable: bool = False) -> None:
             else:
                 raise RuntimeError("The ExecuTorch build did not provide MLX_METALLIB_PATH")
         staging = runpy.run_path(str(ROOT / "packaging/stage.py"))
-        staging["stage"](
-            source, worker, editable=editable, ffmpeg_prefix=ffmpeg_prefix, intel_patches=overlay_hashes
-        )
+        staging["stage"](source, worker, editable=editable, ffmpeg_prefix=ffmpeg_prefix)
 
 
 if __name__ == "__main__":

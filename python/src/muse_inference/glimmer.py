@@ -698,11 +698,11 @@ def _linux_native_worker(settings: Settings) -> tuple[Settings, dict[str, str] |
     intel = installed_backend() == "intel"
     env = intel_worker_environment() if intel else use_rocm_runtime(None)
     settings = resolve_native_device(settings, env)
-    if intel and env is not None and settings.native_device == "gpu" and settings.concurrency > 1:
-        # Only the first batch after idle waits up to 2 ms for other sessions.
-        env.setdefault("MUSE_INTEL_BATCH_WAIT", "1")
-        # Multiple owners can leave entire tiles of the attention mask empty.
-        env.setdefault("GGML_VK_XE2_SKIP_MASKED", "1")
+    if intel and env is not None and settings.native_device == "gpu":
+        env.setdefault("MUSE_GLIMMER_INTEL_GPU", "1")
+        if settings.concurrency > 1:
+            # Let requests arriving together join the first batch after idle.
+            env.setdefault("MUSE_INTEL_BATCH_WAIT", "1")
     return settings, env
 
 

@@ -280,6 +280,40 @@ def test_build_initializes_native_engine_sources_when_needed(acquisition, monkey
     assert initialized is (backend in {"rocm", "intel"})
 
 
+def test_editable_cache_key_tracks_staged_dependency_revisions(acquisition, monkeypatch, tmp_path):
+    module, origin, _ = acquisition
+    monkeypatch.setattr(module, "MLX_SUBMODULES", ["deps/ggml"])
+    dependency = tmp_path / "ggml"
+    dependency.mkdir()
+    git(dependency, "init", "-q")
+    (dependency / "kernel.cpp").write_text("base\n")
+    commit(dependency)
+    git(origin, "submodule", "add", str(dependency), "deps/ggml")
+    pin = commit(origin)
+    source = module.ROOT / module.SUBMODULE
+    git(module.ROOT, "submodule", "update", "--init", "--", module.SUBMODULE)
+    git(source, "fetch", "origin")
+    git(source, "checkout", "-q", "--detach", pin)
+    git(module.ROOT, "add", module.SUBMODULE)
+    assert module.source_checkout() == source
+    assert module.local_source_hash(source) == ""
+
+    child = source / "deps/ggml"
+    fingerprints = set()
+    for version in ("upstream", "candidate"):
+        (child / "kernel.cpp").write_text(version + "\n")
+        commit(child)
+        with pytest.raises(RuntimeError, match="pinned revisions"):
+            module.source_checkout(editable=True)
+        git(source, "add", "deps/ggml")
+        assert module.source_checkout(editable=True) == source
+        with pytest.raises(RuntimeError, match="clean"):
+            module.source_checkout()
+        fingerprints.add(module.local_source_hash(source))
+    assert "" not in fingerprints
+    assert len(fingerprints) == 2
+
+
 def test_the_source_archive_carries_the_rocm_builds_native_engine_sources(acquisition, tmp_path):
     # A fresh checkout's sdist must build the ROCm wheel, whose CMake needs ggml's sources.
     module, origin, _ = acquisition

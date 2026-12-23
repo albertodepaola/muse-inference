@@ -30,7 +30,7 @@ python -m pip install dist/muse_inference-*+intel-py3-none-linux_x86_64.whl
 
 ```sh
 muse-inference pull glimmer_1_5
-muse-inference serve --native-device gpu --context 32768
+muse-inference serve --native-device gpu --context 32768 --concurrency 1
 ```
 
 For Glimmer 1.0, run `muse-inference pull glimmer_1_0` and restart the server. `pull` selects the matching draft model and vision encoder. Both releases accept one JPEG or PNG per conversation. Video is unsupported. See the [client examples](../README.md#use-it).
@@ -40,7 +40,7 @@ For Glimmer 1.0, run `muse-inference pull glimmer_1_0` and restart the server. `
 | Glimmer 1.0 | `muse-glimmer-30B` | FP16 | 131,072 |
 | Glimmer 1.5 | `glimmer_1_5` | Q4_1 | 1,048,576 |
 
-`--context` counts prompt, media and output tokens per request. Sliding layers reuse cache rows, while full-attention layers retain all tokens. Available memory limits practical context and concurrency.
+`--context` counts prompt, media and output tokens per request. The table gives checkpoint limits. Cache memory grows with context and concurrency. Start with one request and increase either setting as GPU memory allows.
 
 Use `--concurrency 4` for four request slots. GPU decoding defaults to three DFlash proposals. Use `--no-dflash` to disable drafting. On multi-GPU systems, set `GGML_VK_VISIBLE_DEVICES` to the desired Intel device index.
 
@@ -54,4 +54,37 @@ scripts/intel-docker.sh pull 1.5
 scripts/intel-docker.sh serve 1.5
 ```
 
-See [native integration and tests](../packaging/native/intel/README.md).
+## Testing companion changes
+
+The standard wheel uses Muse's pinned ExecuTorch and llama.cpp revisions. To test the cache and batching changes, use a fresh Muse checkout and prepare `.wheel-venv` as above. Set `ET_PR` to the [ExecuTorch PR](https://github.com/pytorch/executorch/pulls) number. Choose one [llama.cpp](https://github.com/ggml-org/llama.cpp) source per checkout.
+
+| Source | Set `LLAMA_REF` to |
+| --- | --- |
+| Companion Vulkan PR | `refs/pull/NUMBER/head` with its PR number |
+| Unmodified upstream | `refs/heads/master` |
+| Upstream revision used for comparison | `b580dc116e822c85138c7dfcfc396ec60645cb23` |
+
+The commands below stage the ExecuTorch changes on Muse's pin and select llama.cpp inside that submodule for an editable install. They leave the pins in both projects' commits unchanged. Use a separate checkout for release builds. The newer Vulkan backend downloads its pinned Shaderc sources at configure time.
+
+```sh
+(
+set -eu
+et=third-party/executorch
+llama=backends/native/third-party/llama.cpp
+git submodule update --init --depth 1 -- "$et"
+git -C "$et" submodule update --init --depth 1 -- "$llama"
+git -C "$et" fetch --no-tags --depth 64 origin "refs/pull/${ET_PR:?}/head"
+git -C "$et" merge --ff-only --squash FETCH_HEAD
+git -C "$et/$llama" fetch --no-tags --depth 1 -- origin "${LLAMA_REF:?}"
+git -C "$et/$llama" switch --detach FETCH_HEAD
+git -C "$et" add -- "$llama"
+git -C "$et/$llama" rev-parse HEAD
+MUSE_INFERENCE_NATIVE_BACKEND=intel CMAKE_BUILD_PARALLEL_LEVEL=8 \
+    .wheel-venv/bin/python -m pip install --no-build-isolation -e .
+.wheel-venv/bin/muse-inference pull glimmer_1_5
+.wheel-venv/bin/muse-inference serve --native-device gpu --context 32768 --concurrency 4 \
+    --prefix-cache-entries 8 --dflash --dflash-n-draft 3
+)
+```
+
+Use the same GPU, driver and model files for both builds. Record the printed commit and `vulkaninfo --summary` with each result. The PR and upstream comparison use Vulkan alone.

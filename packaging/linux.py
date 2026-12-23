@@ -127,6 +127,13 @@ def intel_modules(directory: Path) -> list[Path]:
     return modules
 
 
+def check_intel_runtime(dependencies: list[str]) -> None:
+    if "libvulkan.so.1" not in dependencies:
+        raise ValueError("Intel ggml module does not link the Vulkan loader")
+    if {"libdnnl.so.3", "libOpenCL.so.1"}.intersection(dependencies):
+        raise ValueError("Intel wheels require a standalone Vulkan module")
+
+
 def cpu_variant(binary: Path) -> bool:
     """ggml loads an optimized CPU variant only on CPUs that support it, so it may exceed the baseline."""
     return re.fullmatch(r"libggml-cpu-[a-z0-9_]+\.so", binary.name) is not None and binary.name != BASELINE_CPU_VARIANT

@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import runpy
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -18,39 +17,6 @@ from muse_inference.config import load_settings
 PACKAGING = Path(__file__).resolve().parents[1] / "packaging"
 
 
-@pytest.mark.parametrize("case", ["check_windowed", "check_shared"])
-def test_batched_sliding_windows(tmp_path, case):
-    """Exercise the patched cache and batching code without a model or Vulkan."""
-    upstream = PACKAGING.parent / "third-party/executorch"
-    cache = Path("extension/llm/cache")
-    if not (upstream / cache / "cell_cache.cpp").is_file():
-        pytest.skip("requires the pinned ExecuTorch checkout")
-    if platform.system() != "Linux" or not shutil.which("c++") or not shutil.which("git"):
-        pytest.skip("requires Linux, Git and a C++17 compiler")
-    snapshot = tmp_path / "executorch"
-    shutil.copytree(upstream / cache, snapshot / cache)
-    batching = Path("extension/llm/batching")
-    (snapshot / batching).mkdir()
-    for name in ["types.h", "scheduler.h", "decode_first_scheduler.h"]:
-        shutil.copy(upstream / batching / name, snapshot / batching)
-    platform_dir = Path("runtime/platform")
-    (snapshot / platform_dir).mkdir(parents=True)
-    shutil.copy(upstream / platform_dir / "compiler.h", snapshot / platform_dir)
-    patch = PACKAGING / "native/intel/executorch.patch"
-    subprocess.run([
-        "git", "apply", "--include=extension/llm/cache/*",
-        "--include=extension/llm/batching/decode_first_scheduler.h",
-        "--include=extension/llm/batching/shared_prefill.h", patch,
-    ], cwd=snapshot, check=True)
-    binary = tmp_path / case
-    subprocess.run([
-        "c++", "-std=c++17", "-O2", "-Wno-deprecated-declarations", "-I", tmp_path,
-        Path(__file__).parent / "intel" / f"{case}.cpp", snapshot / cache / "cell_cache.cpp",
-        "-o", binary,
-    ], check=True)
-    subprocess.run([binary], check=True)
-
-
 def test_intel_worker_uses_vulkan_and_runtime_loaded_backends(tmp_path):
     build = runpy.run_path(str(PACKAGING / "build_native.py"))
     options = build["intel_options"](tmp_path)
@@ -58,6 +24,16 @@ def test_intel_worker_uses_vulkan_and_runtime_loaded_backends(tmp_path):
             "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=ON", "-DGGML_VULKAN=ON",
             "-DEXECUTORCH_BUILD_CUDA=OFF"}.issubset(options)
     assert "-DGGML_HIP=ON" not in options
+
+
+def test_intel_module_requires_only_the_vulkan_gpu_runtime():
+    linux = runpy.run_path(str(PACKAGING / "linux.py"))
+    linux["check_intel_runtime"](["libvulkan.so.1"])
+    with pytest.raises(ValueError, match="Vulkan loader"):
+        linux["check_intel_runtime"]([])
+    for library in ("libdnnl.so.3", "libOpenCL.so.1"):
+        with pytest.raises(ValueError, match="standalone Vulkan"):
+            linux["check_intel_runtime"](["libvulkan.so.1", library])
 
 
 def test_intel_wheel_requires_both_modules_and_the_correct_tag(tmp_path):
@@ -138,9 +114,21 @@ def test_intel_loader_settings_are_scoped_to_the_worker(intel, monkeypatch):
     assert glimmer.intel_worker_environment()["GGML_VK_VISIBLE_DEVICES"] == "1"
 
 
+@pytest.mark.parametrize("device,clients,enabled", [("gpu", 4, True), ("gpu", 1, True), ("cpu", 4, False)])
+def test_intel_worker_opts_into_native_gpu_path(intel, monkeypatch, device, clients, enabled):
+    key = "MUSE_GLIMMER_INTEL_GPU"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(glimmer, "probe_native_devices", lambda *args: devices(("gpu", "Intel(R) Graphics")))
+    settings = load_settings({}).model_copy(update={"native_device": device, "concurrency": clients})
+    assert glimmer._linux_native_worker(settings)[1].get(key) == ("1" if enabled else None)
+    assert key not in os.environ
+    monkeypatch.setenv(key, "0")
+    assert glimmer._linux_native_worker(settings)[1][key] == "0"
+
+
 @pytest.mark.parametrize("device,clients,enabled", [("gpu", 4, True), ("gpu", 1, False), ("cpu", 4, False)])
-@pytest.mark.parametrize("key", ["MUSE_INTEL_BATCH_WAIT", "GGML_VK_XE2_SKIP_MASKED"])
-def test_concurrent_gpu_settings_are_scoped_to_worker(intel, monkeypatch, device, clients, enabled, key):
+def test_concurrent_gpu_settings_are_scoped_to_worker(intel, monkeypatch, device, clients, enabled):
+    key = "MUSE_INTEL_BATCH_WAIT"
     monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(glimmer, "probe_native_devices", lambda *args: devices(("gpu", "Intel(R) Graphics")))
     settings = load_settings({}).model_copy(update={"native_device": device, "concurrency": clients})
@@ -149,20 +137,6 @@ def test_concurrent_gpu_settings_are_scoped_to_worker(intel, monkeypatch, device
     assert key not in os.environ
     monkeypatch.setenv(key, "0")
     assert glimmer._linux_native_worker(settings)[1][key] == "0"
-
-
-def test_intel_prefill_controls_are_independent(intel, monkeypatch):
-    monkeypatch.setattr(glimmer, "probe_native_devices", lambda *args: devices(("gpu", "Intel(R) Graphics")))
-    settings = load_settings({}).model_copy(update={"native_device": "gpu", "concurrency": 4})
-    controls = {f"GGML_VK_DISABLE_XE2_PREFILL_{op}" for op in ("MM", "GLU", "NARROW", "SHORT")}
-    for key in controls:
-        monkeypatch.delenv(key, raising=False)
-    assert controls.isdisjoint(glimmer._linux_native_worker(settings)[1])
-    for key in sorted(controls):
-        monkeypatch.setenv(key, "1")
-        _, env = glimmer._linux_native_worker(settings)
-        assert {k: env[k] for k in controls & env.keys()} == {key: "1"}
-        monkeypatch.delenv(key)
 
 
 def devices(*descriptions):
@@ -213,25 +187,3 @@ def test_intel_proposals_respect_user_settings(tmp_path, monkeypatch, intel, fla
     monkeypatch.setattr(runtime, "serve", lambda path, settings: seen.append(settings))
     assert cli.main(["serve", "--model", str(model), "--config", str(options), "--dflash", *flags]) == 0
     assert seen[0].dflash and seen[0].dflash_n_draft == expected
-
-
-def test_intel_patches_affect_only_private_sources(tmp_path):
-    source = runpy.run_path(str(PACKAGING / "source.py"))
-    assert set(source["intel_patches"]()) == {"executorch.patch", "ggml.patch"}
-    base = tmp_path / "upstream"
-    inner = Path("backends/native/third-party/llama.cpp")
-    (base / inner).mkdir(parents=True)
-    for path in (base, base / inner):
-        (path / "source").write_text("original\n")
-    copy = tmp_path / "build" / "copy"
-    source["copy_sources"](base, copy)
-    patch = b"--- a/source\n+++ b/source\n@@ -1 +1 @@\n-original\n+intel\n"
-    apply = source["apply_intel_patches"]
-    apply(copy, {"executorch.patch": patch, "ggml.patch": patch})
-    for path in (Path("."), inner):
-        assert (base / path / "source").read_text() == "original\n"
-        assert (copy / path / "source").read_text() == "intel\n"
-    for path, name in [(base, "executorch.patch"), (base / inner, "ggml.patch")]:
-        (path / ".git").touch()
-        with pytest.raises(ValueError, match="unversioned"):
-            apply(base, {name: patch})

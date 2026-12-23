@@ -182,7 +182,7 @@ def local_source_hash(source: Path) -> str:
         changed.update(
             repository / name
             for name in git(
-                repository, "diff", "HEAD", "--name-only", "--ignore-submodules=all", "-z"
+                repository, "diff", "HEAD", "--name-only", "--ignore-submodules=dirty", "-z"
             ).split("\0")
             if name
         )
@@ -191,6 +191,9 @@ def local_source_hash(source: Path) -> str:
         digest.update(str(path.relative_to(source)).encode() + b"\0")
         if path.is_symlink():
             digest.update(b"link\0" + os.fsencode(os.readlink(path)))
+        elif (path / ".git").exists():
+            # A staged gitlink can select a new, otherwise clean dependency.
+            digest.update(b"gitlink\0" + git(path, "rev-parse", "HEAD").strip().encode())
         elif path.is_file():
             digest.update(str(path.stat().st_mode).encode() + b"\0")
             with path.open("rb") as handle:
@@ -198,34 +201,6 @@ def local_source_hash(source: Path) -> str:
         else:
             digest.update(b"deleted")
     return digest.hexdigest() if changed else ""
-
-
-INTEL_OVERLAYS = {
-    "executorch.patch": ".",
-    "ggml.patch": "backends/native/third-party/llama.cpp",
-}
-
-
-def intel_patches() -> dict[str, bytes]:
-    """Keep patch bytes identical between cache lookup and snapshot creation."""
-    directory = ROOT / "packaging/native/intel"
-    return {name: (directory / name).read_bytes() for name in INTEL_OVERLAYS}
-
-
-def apply_intel_patches(snapshot: Path, patches: dict[str, bytes]) -> None:
-    """Apply only to the private source copy used by the Intel build."""
-    for name, contents in patches.items():
-        root = snapshot / INTEL_OVERLAYS[name]
-        if (root / ".git").exists():
-            raise ValueError(f"Expected an unversioned build snapshot at {root}")
-        # A build cache inside the checkout must not inherit the parent repository.
-        subprocess.run(
-            ["git", "apply", "--no-index", "--whitespace=error", "-"],
-            cwd=root,
-            input=contents,
-            check=True,
-            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(root.resolve().parent)},
-        )
 
 
 def copy_sources(source: Path, destination: Path, *, editable: bool = False) -> None:
